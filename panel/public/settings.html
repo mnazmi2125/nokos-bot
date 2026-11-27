@@ -30,25 +30,50 @@
 </aside>
 <main>
 <div class="page active" id="settings">
-  <div class="toolbar"><div class="section-title">⚙️ Pengaturan Harga (Tier Multiplier)</div></div>
+  <div class="toolbar">
+    <div class="section-title">⚙️ Pengaturan Harga (Tier Multiplier)</div>
+    <span class="anchor">Urutan baris = urutan pembuatan (ID) per server → posisi tidak bergeser saat diedit. Tier baru otomatis di paling bawah. Harga jual = (modal × multiplier), dibulatkan psikologis; min profit = jaringan bawah; max kosong = tanpa batas. Perubahan berlaku ≤60 detik (cache bot).</span>
+  </div>
+
+  <!-- Server 1 -->
+  <div class="toolbar"><div class="section-title">⚡ Server 1 — smscodegg</div></div>
   <div class="table-wrap">
     <table>
       <thead><tr>
         <th>ID</th><th>Nama Tier</th><th>Min Modal (Rp)</th><th>Max Modal (Rp)</th>
         <th>Multiplier</th><th>Min Profit (Rp)</th><th>Aktif</th><th>Aksi</th>
       </tr></thead>
-      <tbody id="tblTiers"></tbody>
+      <tbody id="tblT1"></tbody>
     </table>
   </div>
+
+  <!-- Server 2 -->
+  <div class="toolbar"><div class="section-title">🐅 Server 2 — tiger-sms</div></div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr>
+        <th>ID</th><th>Nama Tier</th><th>Min Modal (Rp)</th><th>Max Modal (Rp)</th>
+        <th>Multiplier</th><th>Min Profit (Rp)</th><th>Aktif</th><th>Aksi</th>
+      </tr></thead>
+      <tbody id="tblT2"></tbody>
+    </table>
+  </div>
+
   <div class="toolbar">
     <div class="section-title">➕ Tambah Tier</div>
-    <span class="anchor">Harga jual = (modal × multiplier), dibulatkan psikologis; min profit = jaringan bawah. Max kosong = tanpa batas atas. Perubahan berlaku ≤60 detik (cache bot).</span>
+    <span class="anchor">Pilih server tujuan — tier baru dibuat di paling bawah server tersebut.</span>
   </div>
   <div class="table-wrap">
     <table>
-      <thead><tr><th>Nama</th><th>Min</th><th>Max</th><th>Multiplier</th><th>Min Profit</th><th></th></tr></thead>
+      <thead><tr><th>Server</th><th>Nama</th><th>Min</th><th>Max</th><th>Multiplier</th><th>Min Profit</th><th></th></tr></thead>
       <tbody>
         <tr>
+          <td>
+            <select id="nServer" style="padding:5px 8px;border:1px solid var(--border);border-radius:6px">
+              <option value="server1">⚡ Server 1</option>
+              <option value="server2">🐅 Server 2</option>
+            </select>
+          </td>
           <td><input type="text" id="nName" placeholder="contoh: Murah" style="width:120px;padding:4px 6px"></td>
           <td><input type="number" id="nMin" placeholder="1" style="width:100px;padding:4px 6px"></td>
           <td><input type="number" id="nMax" placeholder="kosong = tanpa batas" style="width:140px;padding:4px 6px"></td>
@@ -66,10 +91,10 @@
 <script>
 let tiers = [];
 
-async function load() {
-  tiers = await api("/tiers") || [];
-  const tb = document.getElementById("tblTiers");
-  tb.innerHTML = tiers.map(t => `
+const EMPTY_ROW = `<tr><td colspan="8" class="empty">Belum ada tier — bot memakai konfigurasi bawaan.</td></tr>`;
+
+function rowHtml(t) {
+  return `
     <tr>
       <td class="id-mono">#${t.id}</td>
       <td><input type="text" id="n${t.id}" value="${t.name}" style="width:110px;padding:4px 6px"></td>
@@ -83,7 +108,19 @@ async function load() {
         <button class="btn btn-sm btn-outline" onclick="delTier(${t.id}, '${t.name}')">Hapus</button>
       </td>
     </tr>
-  `).join("") || `<tr><td colspan="8" class="empty">Belum ada tier — bot memakai konfigurasi bawaan.</td></tr>`;
+  `;
+}
+
+async function load() {
+  tiers = await api("/tiers") || [];
+  // Dipisah per server + urut ID (urutan pembuatan) → baris TIDAK pernah
+  // bergeser saat diedit; tier baru selalu paling bawah.
+  const byServer = (s) =>
+    tiers.filter((t) => t.server === s).sort((a, b) => a.id - b.id);
+  const t1 = byServer("server1");
+  const t2 = byServer("server2");
+  document.getElementById("tblT1").innerHTML = t1.map(rowHtml).join("") || EMPTY_ROW;
+  document.getElementById("tblT2").innerHTML = t2.map(rowHtml).join("") || EMPTY_ROW;
 }
 
 function body(id) {
@@ -121,12 +158,12 @@ async function delTier(id, name) {
 
 document.getElementById("btnAdd").addEventListener("click", async () => {
   const b = {
+    server: document.getElementById("nServer").value, // server tujuan tier baru
     name: document.getElementById("nName").value.trim(),
     min_price: document.getElementById("nMin").value,
     max_price: document.getElementById("nMax").value,
     multiplier: document.getElementById("nMult").value,
     min_profit: document.getElementById("nProfit").value || "0",
-    server: "server1",
   };
   if (!b.name || !b.min_price || !b.multiplier) return alert("Isi Nama, Min, dan Multiplier.");
   const r = await api("/tiers", { method: "POST", body: JSON.stringify(b) });
