@@ -175,17 +175,17 @@ export const resellerPanelKb = new InlineKeyboard()
 export const orderServerKb = new InlineKeyboard()
   .text("Server 1", "srv:1")
   .row()
-  .text("Server 2 🐅", "srv:2")
+  .text("Server 2", "srv:2")
   .row()
   .text("↩️ Kembali", "back_menu");
 
 export const orderServerText = `🖥 *PILIH SERVER OTP*
 
 ⚡ *SERVER 1 — HIGH STOCK*
-Server utama (smscodegg) dengan stok nomor dalam jumlah besar dan performa stabil.
+Server utama layanan dengan stok nomor dalam jumlah besar dan performa stabil.
 
-🐅 *SERVER 2 — TIGER SMS*
-Server baru (tiger-sms) — katalog internasional, harga USD.
+🪄 *SERVER 2 — MID RATE*
+Server dengan layanan stok global dan katalog internasional rate middle.
 
 Silakan pilih server melalui tombol di bawah ini :`;
 
