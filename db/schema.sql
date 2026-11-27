@@ -154,3 +154,16 @@ INSERT IGNORE INTO tb_settings (`key`, `value`) VALUES
   ('deposit_qris_enabled', '0'),
   ('poll_interval_sec', '4'),
   ('order_timeout_min', '20');
+
+-- Provider pembayaran QRIS (panel: on/off per provider; bot baca tabel ini)
+CREATE TABLE IF NOT EXISTS tb_provider (
+  id          INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  code        VARCHAR(32) NOT NULL,
+  name        VARCHAR(64) NOT NULL,
+  enabled     TINYINT(1) NOT NULL DEFAULT 0,
+  sort        INT NOT NULL DEFAULT 0,
+  created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_provider_code (code)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

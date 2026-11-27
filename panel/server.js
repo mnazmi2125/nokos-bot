@@ -242,6 +242,24 @@ app.delete("/api/tiers/:id", requireAuth, async (req, res) => {
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// ── Provider QRIS (tb_provider) — on/off per provider ──
+app.get("/api/providers", requireAuth, async (req, res) => {
+  try { res.json(await query("SELECT id,code,name,enabled,sort,updated_at FROM tb_provider ORDER BY sort ASC, id ASC")); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.patch("/api/providers/:id", requireAuth, async (req, res) => {
+  try {
+    const { enabled, sort } = req.body;
+    const sets = [], p = [];
+    if (enabled !== undefined) { sets.push("enabled=?"); p.push(Number(enabled) ? 1 : 0); }
+    if (sort !== undefined) { sets.push("sort=?"); p.push(parseInt(sort) || 0); }
+    if (!sets.length) return res.status(400).json({ error: "Tidak ada perubahan" });
+    p.push(req.params.id);
+    await query(`UPDATE tb_provider SET ${sets.join(", ")} WHERE id=?`, p);
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 app.get("/api/finance/summary", requireAuth, async (req, res) => {
   try {
     const [dep] = await query("SELECT COALESCE(SUM(amount),0) AS total FROM tb_deposits WHERE status='PAID'");

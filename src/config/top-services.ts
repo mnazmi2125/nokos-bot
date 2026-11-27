@@ -24,6 +24,30 @@ export const TOP_SERVICES: Record<string, string[]> = {
     "gmail",
     "zoom",
   ],
+  // Tiger SMS (server2) — daftar sama seperti smscodegg. Service yang tidak
+  // ada di katalog tiger OTOMATIS dilewati orderServiceList (tanpa tombol kosong).
+  tigersms: [
+    "whatsapp",
+    "facebook",
+    "michat",
+    "telegram",
+    "instagram",
+    "threads",
+    "tiktok",
+    "twitter",
+    "spotify",
+    "netflix",
+    "shopee",
+    "lazada",
+    "tokopedia",
+    "grab",
+    "gojek",
+    "discord",
+    "google",
+    "youtube",
+    "gmail",
+    "zoom",
+  ],
 };
 
 // Provider yang sedang dipakai bot saat ini (catalog smscode.gg).

@@ -1,4 +1,4 @@
-import { InlineKeyboard } from "grammy";
+import { Bot, InlineKeyboard } from "grammy";
 
 function csUrl(csContact?: string | null): string {
   if (!csContact) return "https://t.me/belzzzea";
@@ -7,22 +7,25 @@ function csUrl(csContact?: string | null): string {
 }
 
 function buildMenu(csContact?: string | null): InlineKeyboard {
+  // Warna tombol (Bot API 9.4): success=hijau, primary=biru, danger=merah
   const kb = new InlineKeyboard()
-    .text(" Cara Penggunaan", "help")
+    .text(" Cara Penggunaan", "help").danger()
     .row()
-    .text(" Order OTP", "order")
-    .text(" Deposit", "deposit")
+    .text(" Order OTP", "order").success()
+    .text(" Order Noktel", "noktel").primary()
     .row()
-    .text(" Histori Order", "hist_order")
-    .text(" Histori Deposit", "hist_deposit")
+    .text(" Suntik Followers", "suntik_followers").success()
+    .text(" Deposit", "deposit").primary()
     .row()
-    .text(" Referral", "referral")
-    .url(" Contact CS", csUrl(csContact))
-    .row();
+    .text(" Histori Order", "hist_order").success()
+    .text(" Histori Deposit", "hist_deposit").primary()
+    .row()
+    // .text(" Referral", "referral")
+    .url(" Contact CS", csUrl(csContact)).success()
   if (process.env.RESELLER_MODE !== "1") {
-    kb.text(" Reseller Bot", "reseller").text("SMM Panel", "panel").row();
+    kb.text(" Reseller Bot", "reseller").primary().text("", "panel").row();
   }
-  return kb.text(" Syarat Ketentuan", "tos");
+  return kb.text(" Syarat Ketentuan", "tos").danger();
 }
 
 export const menu = buildMenu();
@@ -172,12 +175,17 @@ export const resellerPanelKb = new InlineKeyboard()
 export const orderServerKb = new InlineKeyboard()
   .text("Server 1", "srv:1")
   .row()
+  .text("Server 2 🐅", "srv:2")
+  .row()
   .text("↩️ Kembali", "back_menu");
 
 export const orderServerText = `🖥 *PILIH SERVER OTP*
 
 ⚡ *SERVER 1 — HIGH STOCK*
-Server utama dengan stok nomor dalam jumlah besar dan performa stabil.
+Server utama (smscodegg) dengan stok nomor dalam jumlah besar dan performa stabil.
+
+🐅 *SERVER 2 — TIGER SMS*
+Server baru (tiger-sms) — katalog internasional, harga USD.
 
 Silakan pilih server melalui tombol di bawah ini :`;
 
@@ -192,13 +200,20 @@ export function serviceListText(
   total: number,
   page: number,
   pages: number,
-  query?: string
+  query?: string,
+  server: string = "server1"
 ): string {
-  const info = query
-    ? `🔍 Hasil pencarian: *${query}* (${total} layanan)`
-    : `🖥 *Server :* Server 1
+  const serverLabel =
+    server === "server2"
+      ? `🖥 *Server :* Server 2 (Tiger SMS)
+
+*Katalog Internasional:* Stok global, harga USD. (${total} layanan)`
+      : `🖥 *Server :* Server 1
 
 *Server High Stock:* Stok nomor dalam jumlah besar dan performa stabil. (${total} layanan)`;
+  const info = query
+    ? `🔍 Hasil pencarian: *${query}* (${total} layanan)`
+    : serverLabel;
 
   return `📚 *PILIH LAYANAN OTP*
 
@@ -625,7 +640,7 @@ export function historyDepositText(o: {
   createdAt: string;
 }): string {
   const s = HISTORY_DEPOSIT_STATUS[o.status] ?? { icon: "❔", label: o.status };
-  return `👁 Rp ${o.amount.toLocaleString("id-ID")} | #${o.idx}
+  return `💰Rp ${o.amount.toLocaleString("id-ID")} | #${o.idx}
 
 💳 ID : \`${o.externalId}\`
 ${s.icon} Status : ${s.label}
@@ -641,7 +656,7 @@ export function historyDepositKb(page: number, totalPages: number): InlineKeyboa
     if (page < totalPages) kb.text("▶️", `hdep:${page + 1}`);
     kb.row();
   }
-  kb.text("👁 Kembali", "back_menu");
+  kb.text(" 🔙Kembali", "back_menu");
   return kb;
 }
 
@@ -673,19 +688,25 @@ Silakan ketik angka nominal deposit yang Anda inginkan (tanpa titik/koma).
 _Minimal: Rp ${DEPOSIT_MIN.toLocaleString("id-ID")}_
 _Maksimal: Rp ${DEPOSIT_MAX.toLocaleString("id-ID")}_`;
 
-export function depositMethodText(nominal: number): string {
+export function depositMethodText(nominal: number, available = true): string {
   return `💳 *METODE PEMBAYARAN DEPOSIT*
 
 *Nominal Deposit :* Rp ${nominal.toLocaleString("id-ID")}
 
-Silakan pilih salah satu metode QRIS di bawah.
-Metode yang tersedia bisa discan dari aplikasi bank / e-wallet apa pun.`;
+${available
+    ? "Silakan pilih salah satu metode QRIS di bawah.\nMetode yang tersedia bisa discan dari aplikasi bank / e-wallet apa pun."
+    : "⚠️ *Metode QRIS sedang tidak tersedia.*\nHubungi admin bila butuh bantuan."}`;
 }
 
-export const depositMethodKb = new InlineKeyboard()
-  .text("QRIS", "dep:pay")
-  .row()
-  .text("🔙 Kembali", "dep:back");
+export function depositMethodKb(providers: { code: string; name: string }[]): InlineKeyboard {
+  const kb = new InlineKeyboard();
+  const multi = providers.length > 1;
+  for (const p of providers) {
+    kb.text(multi ? `QRIS — ${p.name}` : "QRIS", `dep:pay:${p.code}`).row();
+  }
+  kb.text("🔙 Kembali", "dep:back");
+  return kb;
+}
 
 export function depositCreatedText(o: {
   orderId: string;
@@ -858,6 +879,52 @@ ${now}
 
  *Shortcuts :*
  /start - Mulai Bot`;
+}
+
+// Escape teks untuk Rich HTML (hanya & < > yang wajib)
+function escRich(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+// Versi Rich Message (Bot API 10.1+) dari menu — tabel asli <table>.
+// Dikirim via sendRichMessage; kalau gagal, pemanggil fallback ke menuText biasa.
+export function menuRichHtml(
+  name: string,
+  id: number,
+  username: string,
+  balance: number,
+  totalUser: number
+): string {
+  const d = new Date();
+  const tanggal = d.toLocaleDateString("id-ID", {
+    timeZone: "Asia/Jakarta",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+  const jam = d.toLocaleTimeString("en-GB", { timeZone: "Asia/Jakarta", hour12: false });
+  const now = `${tanggal} pukul ${jam} WIB`;
+
+  return `<p> <b>🐕 HACHI BOT</b></p>
+<p><b>Selamat datang ${escRich(name)}, di HACHI BOT🪄</b></p>
+<p>&nbsp; </p>
+<p><b>Kami Menyediakan Produk Layanan Login OTP, Akun Telegram, dan SMM yang berkualitas secara Real-Time 24/7 🤖</b></p>
+<p>&nbsp;</p>
+
+
+<b>🦸🏻‍♂️ Ringkasan Akun</b>
+<p>⌚️${now} </p>
+<table bordered striped compact>
+<tr><th>User ID</th><td>${id}</td></tr>
+<tr><th>Username</th><td>${username === "-" ? "-" : "@" + escRich(username)}</td></tr>
+<tr><th> Saldo</th><td>Rp ${balance.toLocaleString("id-ID")}</td></tr>
+<tr><th>Total User</th><td>${totalUser.toLocaleString("id-ID")}</td></tr>
+</table>
+<p><b>History OTP :</b> @InfoNokosHachi</p>
+
+<blockquote>Tekan menu di bawah untuk memulai.</blockquote>
+
+<p><b> Mulai Bot : /start</b></p>`;
 }
 
 export const helpText = `*CARA PENGGUNAAN BOT*

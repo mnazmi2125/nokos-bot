@@ -29,22 +29,50 @@
   </ul>
 </aside>
 <main>
-<div class="page active" id="qris-provider">
-  <div class="toolbar"><div class="section-title">💳 Manajemen Provider QRIS</div></div>
+<div class="page active" id="qrisProvider">
+  <div class="toolbar"><div class="section-title">💳 Provider QRIS (on/off)</div></div>
   <div class="table-wrap">
     <table>
-      <thead><tr><th>Provider</th><th>Status</th><th>Saldo Tersisa</th><th>Info</th></tr></thead>
-      <tbody>
-        <tr><td>Mayar</td><td><span class="badge ACTIVE">Aktif</span></td><td>-</td><td class="anchor">Pengaturan via .env / Settings</td></tr>
-        <tr><td>GoPay QRIS</td><td><span class="badge PENDING">Siap</span></td><td>-</td><td class="anchor">Pengaturan via .env / Settings</td></tr>
-        <tr><td>Tripay</td><td><span class="badge PENDING">Siap</span></td><td>-</td><td class="anchor">Pengaturan via .env / Settings</td></tr>
-      </tbody>
+      <thead><tr><th>Provider</th><th>Kode</th><th>Status</th><th>Urutan</th><th>Terakhir Diubah</th></tr></thead>
+      <tbody id="tblProviders"></tbody>
     </table>
   </div>
-  <div class="empty">Info saldo akan ditampilkan setelah kamu menambahkan kolom saldo di database dan mengisi API key di Settings.</div>
+  <div class="anchor" style="margin-top:8px">
+    Provider ON = tombol QRIS muncul di menu Deposit bot. Kalau semua OFF, menu Deposit disembunyikan.
+    Kredensial/API key tetap di file <b>.env</b> (tidak disimpan di database).
+  </div>
 </div>
 </main>
 </div>
 <script src="js/app.js"></script>
+<script>
+async function load() {
+  const rows = await api("/providers") || [];
+  const tb = document.getElementById("tblProviders");
+  tb.innerHTML = rows.map(p => `
+    <tr>
+      <td>${p.name}</td>
+      <td class="id-mono">${p.code}</td>
+      <td><input type="checkbox" ${p.enabled ? "checked" : ""} onchange="toggle(${p.id}, this.checked, '${p.name}')"></td>
+      <td><input type="number" id="sort${p.id}" value="${p.sort}" style="width:70px;padding:4px 6px" onchange="setSort(${p.id}, this.value)"></td>
+      <td class="anchor">${fmtDate(p.updated_at)}</td>
+    </tr>
+  `).join("") || `<tr><td colspan="5" class="empty">Belum ada provider — jalankan bot sekali untuk seed awal.</td></tr>`;
+}
+
+async function toggle(id, on, name) {
+  if (!confirm(`${on ? "Aktifkan" : "Nonaktifkan"} provider "${name}"?`)) { load(); return; }
+  const r = await api("/providers/" + id, { method: "PATCH", body: JSON.stringify({ enabled: on ? 1 : 0 }) });
+  if (r && r.error) { alert(r.error); }
+  load();
+}
+
+async function setSort(id, val) {
+  await api("/providers/" + id, { method: "PATCH", body: JSON.stringify({ sort: Number(val) }) });
+  load();
+}
+
+load();
+</script>
 </body>
 </html>

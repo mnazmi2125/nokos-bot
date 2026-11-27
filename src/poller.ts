@@ -2,7 +2,8 @@ import type { Bot } from "grammy";
 import { q1 } from "./db/index.js";
 import { DbOrder, getActiveOrders, updateOrderStatus } from "./db/orders.js";
 import { changeBalance } from "./db/users.js";
-import { cancelOrder as providerCancel, getOrder } from "./providers/smscode/orders.js";
+// Router per kolom `tb_orders.server` — server1=smscodegg, server2=tiger-sms.
+import { cancelOrder as providerCancel, getOrder } from "./providers/index.js";
 import { orderCardText, orderCardKb, depositPaidText, depositStatusText, backToMenuKb } from "./ui.js";
 import { getPendingDeposits, markDeposit, DbDeposit } from "./db/deposits.js";
 import { creditOrderMargin } from "./db/resellers.js";
@@ -182,7 +183,7 @@ async function pollOnce(): Promise<void> {
         await refundExpired(o);
         continue;
       }
-      const po = await getOrder(o.provider_order_id);
+      const po = await getOrder(o.server, o.provider_order_id);
       if (po.status === "OTP_RECEIVED" && po.otp_code) {
         await updateOrderStatus(o.id, "OTP_RECEIVED", {
           otpCode: po.otp_code,
@@ -232,7 +233,7 @@ export async function cancelOrderHandler(
   if (o.status !== "ACTIVE") return { ok: false, reason: "Order sudah tidak aktif" };
 
   try {
-    await providerCancel(o.provider_order_id);
+    await providerCancel(o.server, o.provider_order_id);
   } catch (e) {
     const msg = (e as Error).message;
     if (msg.toLowerCase().includes("too early")) {
@@ -262,9 +263,9 @@ export async function finishOrderHandler(orderId: number): Promise<{ ok: boolean
   const o = await q1<DbOrder>("SELECT * FROM tb_orders WHERE id = ?", [orderId]);
   if (!o) return { ok: false, reason: "Order tidak ditemukan" };
   if (o.status !== "OTP_RECEIVED") return { ok: false, reason: "OTP belum diterima" };
-  const { finishOrder } = await import("./providers/smscode/orders.js");
+  const { finishOrder } = await import("./providers/index.js");
   try {
-    await finishOrder(o.provider_order_id);
+    await finishOrder(o.server, o.provider_order_id);
   } catch (e) {
     return { ok: false, reason: (e as Error).message };
   }

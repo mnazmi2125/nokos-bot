@@ -37,6 +37,31 @@ export async function migrate(): Promise<void> {
       [t.name, t.min, t.max, t.mult, t.minProfit, t.min]
     );
   }
+  // Seed tier server2 (tiger-sms): salin ATURAN server1 (bisa sudah diedit via
+  // panel) — hanya sekali, bila server2 masih kosong. Selanjutnya bebas diedit.
+  const s2 = await q1<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM tb_price_tiers WHERE server='server2'"
+  );
+  if (s2 && s2.c === 0) {
+    await dbQuery(
+      `INSERT INTO tb_price_tiers (server, name, min_price, max_price, multiplier, min_profit, active)
+       SELECT 'server2', name, min_price, max_price, multiplier, min_profit, active
+       FROM tb_price_tiers WHERE server='server1'`
+    );
+    console.log("[db] tier server2 disalin dari server1");
+  }
+  const providers = [
+    { code: "gopayqris", name: "GoPay Merchant QRIS", enabled: 1, sort: 0 },
+    { code: "doku", name: "DOKU", enabled: 0, sort: 1 },
+  ];
+  for (const p of providers) {
+    await dbQuery(
+      `INSERT INTO tb_provider (code, name, enabled, sort)
+       SELECT ?, ?, ?, ? FROM DUAL
+       WHERE NOT EXISTS (SELECT 1 FROM tb_provider WHERE code = ?)`,
+      [p.code, p.name, p.enabled, p.sort, p.code]
+    );
+  }
   const alters = [
     "ALTER TABLE tb_orders ADD COLUMN chat_id BIGINT NULL AFTER phone_number",
     "ALTER TABLE tb_orders ADD COLUMN message_id BIGINT NULL AFTER chat_id",

@@ -17,6 +17,7 @@ import {
   resellerMarginAmountPromptText,
   resellerBackKb,
   menuText,
+  menuRichHtml,
   helpTextFor,
   orderServerKb,
   orderServerText,
@@ -78,6 +79,8 @@ import {
   DEPOSIT_MAX,
 } from "./ui.js";
 import { orderServiceList } from "./config/top-services.js";
+// Registry provider — semua panggilan katalog kini membawa `server`
+// (server1=smscodegg, server2=tiger-sms). Lihat src/providers/index.ts.
 import {
   getServices,
   getCountries,
@@ -85,11 +88,9 @@ import {
   filterProducts,
   getOperators,
   getProviderBalance,
-  SmsService,
-  SmsCountry,
-  SmsProduct,
-} from "./providers/smscode/catalog.js";
-import { createOrder } from "./providers/smscode/orders.js";
+  createOrder,
+} from "./providers/index.js";
+import type { SmsService, SmsCountry, SmsProduct } from "./providers/smscode/catalog.js";
 import { calcPrice, loadTiers } from "./pricing.js";
 import { getOrCreateUser, changeBalance } from "./db/users.js";
 import { q1 } from "./db/index.js";
@@ -104,6 +105,7 @@ import {
   deductResellerMargin,
 } from "./db/resellers.js";
 import { getSetting, setSetting } from "./db/settings.js";
+import { listEnabledProviders, type DbProvider } from "./db/providers.js";
 import { ttlCache } from "./cache.js";
 import { newBatchId, insertOrder, countUserOrders, getUserOrdersPaged } from "./db/orders.js";
 import { insertWithdrawal, getWithdrawalsPaged, countWithdrawals, hasPendingWithdrawal } from "./db/withdrawals.js";
@@ -115,7 +117,7 @@ import {
   countUserDeposits,
   getUserDepositsPaged,
 } from "./db/deposits.js";
-import { getPgAdapter, DEPOSIT_EXPIRE_MIN } from "./pg/index.js";
+import { getPgAdapter, getPgAdapterFor, DEPOSIT_EXPIRE_MIN } from "./pg/index.js";
 import { setOtpNotifier, deliverOtpCode, gopayHealth } from "./pg/qris/gopay.js";
 import { qrPhotoSource } from "./pg/qr.js";
 import { startPoller, cancelOrderHandler, finishOrderHandler } from "./poller.js";
@@ -157,17 +159,26 @@ async function menuKb(): Promise<InlineKeyboard> {
   return OWNER_ID == null ? menu : buildMenuKb(await activeCsContact());
 }
 
-let svcCache: { at: number; services: SmsService[] } | null = null;
-let countryCache: { at: number; countries: SmsCountry[] } | null = null;
+// Cache per-server — server1 & server2 TIDAK boleh ketuker.
+const svcCache = new Map<string, { at: number; services: SmsService[] }>();
+const countryCache = new Map<string, { at: number; countries: SmsCountry[] }>();
 const PROD_TTL = 15 * 60_000;
-const prodCache = new Map<number, { at: number; products: Awaited<ReturnType<typeof getProducts>> }>();
+const prodCache = new Map<string, { at: number; products: SmsProduct[] }>(); // key: `${server}:${platformId}`
 
 const userView = new Map<
   number,
-  { list: ServiceItem[]; page: number; query?: string; chatId: number; msgId: number }
+  {
+    list: ServiceItem[];
+    page: number;
+    query?: string;
+    chatId: number;
+    msgId: number;
+    server: string;
+  }
 >();
 
 interface CountryViewState {
+  server: string;
   service: ServiceItem;
   list: CountryItem[];
   page: number;
@@ -175,6 +186,7 @@ interface CountryViewState {
 const countryView = new Map<number, CountryViewState>();
 
 interface OperatorViewState {
+  server: string;
   service: ServiceItem;
   country: CountryItem;
   list: OperatorItem[];
@@ -203,33 +215,45 @@ function clearResellerInput(id: number): void {
   awaitingWdPaymentInfo.delete(id);
 }
 
-async function loadServices(): Promise<SmsService[]> {
-  if (svcCache && Date.now() - svcCache.at < 300_000) return svcCache.services;
-  const data = (await getServices()).filter((s) => s.active);
-  svcCache = { at: Date.now(), services: data };
+async function loadServices(server: string = "server1"): Promise<SmsService[]> {
+  const hit = svcCache.get(server);
+  if (hit && Date.now() - hit.at < 300_000) return hit.services;
+  const data = (await getServices(server)).filter((s) => s.active);
+  svcCache.set(server, { at: Date.now(), services: data });
   return data;
 }
 
-async function loadCountries(): Promise<SmsCountry[]> {
-  if (countryCache && Date.now() - countryCache.at < 600_000) return countryCache.countries;
-  const data = await getCountries();
-  countryCache = { at: Date.now(), countries: data };
+async function loadCountries(server: string = "server1"): Promise<SmsCountry[]> {
+  const hit = countryCache.get(server);
+  if (hit && Date.now() - hit.at < 600_000) return hit.countries;
+  const data = await getCountries(server);
+  countryCache.set(server, { at: Date.now(), countries: data });
   return data;
 }
 
-async function loadProducts(platformId: number) {
-  const cached = prodCache.get(platformId);
+// Provider QRIS aktif dari panel (tb_provider) — cache 60 detik.
+let provCache: { at: number; list: DbProvider[] } | null = null;
+async function enabledQrProviders(): Promise<DbProvider[]> {
+  if (provCache && Date.now() - provCache.at < 60_000) return provCache.list;
+  const list = await listEnabledProviders();
+  provCache = { at: Date.now(), list };
+  return list;
+}
+
+async function loadProducts(server: string, platformId: number): Promise<SmsProduct[]> {
+  const key = `${server}:${platformId}`;
+  const cached = prodCache.get(key);
   if (cached && Date.now() - cached.at < PROD_TTL) return cached.products;
-  const data = await getProducts(platformId);
-  prodCache.set(platformId, { at: Date.now(), products: data });
+  const data = await getProducts(server, platformId);
+  prodCache.set(key, { at: Date.now(), products: data });
   return data;
 }
 
-async function refreshAllProducts(services: SmsService[]): Promise<void> {
+async function refreshAllProducts(server: string, services: SmsService[]): Promise<void> {
   for (const s of services) {
     try {
-      const data = await getProducts(s.id);
-      prodCache.set(s.id, { at: Date.now(), products: data });
+      const data = await getProducts(server, s.id);
+      prodCache.set(`${server}:${s.id}`, { at: Date.now(), products: data });
     } catch (e) {
       console.warn(`[refresh] produk ${s.name} gagal:`, (e as Error).message);
     }
@@ -238,17 +262,19 @@ async function refreshAllProducts(services: SmsService[]): Promise<void> {
 
 async function warmup() {
   try {
-    const services = await loadServices();
-    await loadCountries();
+    const services = await loadServices("server1");
+    await loadCountries("server1");
     console.log(`[warmup] ${services.length} layanan, negara siap — mulai prefetch produk...`);
-    await refreshAllProducts(services);
+    await refreshAllProducts("server1", services);
     console.log(`[warmup] semua produk siap`);
     // Proactive refresh: perbarui cache 2 menit sebelum expired, tanpa tunggu user klik
+    // Hanya server1 (smscodegg). Server2 (tiger) sengaja TIDAK diprefetch —
+    // 986 layanan, cukup getOffers on-demand per layanan saat user klik.
     setInterval(async () => {
       try {
-        const svcs = await loadServices();
-        await loadCountries();
-        await refreshAllProducts(svcs);
+        const svcs = await loadServices("server1");
+        await loadCountries("server1");
+        await refreshAllProducts("server1", svcs);
         console.log(`[refresh] cache produk diperbarui (${new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta" })})`);
       } catch (e) {
         console.warn("[refresh] gagal:", (e as Error).message);
@@ -259,10 +285,10 @@ async function warmup() {
   }
 }
 
-async function loadCountryStock(platformId: number): Promise<CountryItem[]> {
+async function loadCountryStock(server: string, platformId: number): Promise<CountryItem[]> {
   const [products, countries] = await Promise.all([
-    loadProducts(platformId),
-    loadCountries(),
+    loadProducts(server, platformId),
+    loadCountries(server),
   ]);
   const byCountry = new Map<number, number>();
   for (const p of products) {
@@ -285,21 +311,24 @@ async function showServicePage(ctx: Context, userId: number) {
   if (!view) return;
   const pages = Math.max(1, Math.ceil(view.list.length / PAGE_SIZE));
   await ctx
-    .editMessageText(serviceListText(view.list.length, view.page, pages, view.query), {
-      parse_mode: "Markdown",
-      reply_markup: serviceListKb(view.list, view.page, pages),
-    })
+    .editMessageText(
+      serviceListText(view.list.length, view.page, pages, view.query, view.server),
+      {
+        parse_mode: "Markdown",
+        reply_markup: serviceListKb(view.list, view.page, pages),
+      }
+    )
     .catch(() => {});
 }
 
 // Cache total user — COUNT(*) tidak perlu di-query di setiap render menu (cukup segar tiap 60 dtk)
 const totalUserCache = ttlCache<number>(60_000);
 
-async function renderMenu(from: {
+async function menuData(from: {
   id: number;
   first_name?: string | undefined;
   username?: string | undefined;
-}): Promise<string> {
+}): Promise<{ name: string; balance: number; totalUser: number }> {
   let balance = 0;
   let totalUser = 0;
   if (process.env.DATABASE_URL) {
@@ -314,32 +343,74 @@ async function renderMenu(from: {
       console.error("[db] renderMenu gagal:", (e as Error).message);
     }
   }
-  return menuText(
-    from.first_name || from.username || "Pengguna",
-    from.id,
-    from.username ?? "-",
-    balance,
-    totalUser
-  );
+  return { name: from.first_name || from.username || "Pengguna", balance, totalUser };
+}
+
+async function renderMenu(from: {
+  id: number;
+  first_name?: string | undefined;
+  username?: string | undefined;
+}): Promise<string> {
+  const m = await menuData(from);
+  return menuText(m.name, from.id, from.username ?? "-", m.balance, m.totalUser);
+}
+
+// Menu versi Rich Message (tabel asli) — dipakai /start dengan fallback.
+async function renderMenuRich(from: {
+  id: number;
+  first_name?: string | undefined;
+  username?: string | undefined;
+}): Promise<string> {
+  const m = await menuData(from);
+  return menuRichHtml(m.name, from.id, from.username ?? "-", m.balance, m.totalUser);
+}
+
+// Kirim menu (baru) — coba rich message, fallback ke menu Markdown lama.
+// opts.effectId = animasi efek layar penuh saat pesan dikirim (hanya untuk /start).
+async function replyMenu(
+  ctx: { reply: (...args: any[]) => any; replyWithRichMessage: (...args: any[]) => any },
+  from: { id: number; first_name?: string | undefined; username?: string | undefined },
+  opts: { effectId?: string } = {}
+) {
+  const kb = await menuKb();
+  const extra = opts.effectId ? { message_effect_id: opts.effectId } : {};
+  try {
+    return await ctx.replyWithRichMessage({ html: await renderMenuRich(from) }, { reply_markup: kb, ...extra });
+  } catch (e) {
+    console.warn("[rich] reply rich gagal, fallback menu biasa:", (e as Error).message);
+    return ctx.reply(await renderMenu(from), { parse_mode: "Markdown", reply_markup: kb, ...extra });
+  }
+}
+
+// Edit pesan jadi menu (baru) — coba rich, fallback ke Markdown lama.
+async function editMenu(
+  ctx: { editMessageText: (...args: any[]) => any },
+  from: { id: number; first_name?: string | undefined; username?: string | undefined }
+) {
+  const kb = await menuKb();
+  try {
+    return await ctx.editMessageText({ html: await renderMenuRich(from) }, { reply_markup: kb });
+  } catch (e) {
+    console.warn("[rich] edit rich gagal, fallback menu biasa:", (e as Error).message);
+    return ctx.editMessageText(await renderMenu(from), {
+      parse_mode: "Markdown",
+      reply_markup: kb,
+    });
+  }
 }
 
 bot.command("start", async (ctx) => {
   const from = ctx.from;
   if (!from) return;
   clearResellerInput(from.id);
-  return ctx.reply(await renderMenu(from), {
-    parse_mode: "Markdown",
-    reply_markup: await menuKb(),
-  });
+  // Efek animasi 🎉 saat pesan dikirim — ganti ID untuk efek lain (lihat MessageEffectIds)
+  return replyMenu(ctx, from, { effectId: "5046509860389126442" });
 });
 
 bot.command("menu", async (ctx) => {
   if (!ctx.from) return;
   clearResellerInput(ctx.from.id);
-  return ctx.reply(await renderMenu(ctx.from), {
-    parse_mode: "Markdown",
-    reply_markup: await menuKb(),
-  });
+  return replyMenu(ctx, ctx.from);
 });
 
 bot.command("order", async (ctx) => {
@@ -797,22 +868,30 @@ bot.callbackQuery("order", async (ctx) => {
   });
 });
 
-bot.callbackQuery("srv:1", async (ctx) => {
+async function openServer(ctx: Context & { from: object }, server: string) {
+  const from = ctx.from as { id: number };
   await ctx.answerCallbackQuery({ text: "⏳ Memuat layanan..." });
   try {
-    const services = await loadServices();
-    const msg = ctx.callbackQuery.message;
-    userView.set(ctx.from.id, {
-      list: orderServiceList(services.map((s) => ({ id: s.id, name: s.name }))),
+    const services = await loadServices(server);
+    const msg = ctx.callbackQuery?.message;
+    userView.set(from.id, {
+      list: orderServiceList(
+        services.map((s) => ({ id: s.id, name: s.name })),
+        server === "server2" ? "tigersms" : undefined
+      ),
       page: 1,
-      chatId: msg?.chat.id ?? ctx.from.id,
+      chatId: msg?.chat.id ?? from.id,
       msgId: msg?.message_id ?? 0,
+      server,
     });
-    await showServicePage(ctx, ctx.from.id);
+    await showServicePage(ctx as Context, from.id);
   } catch (e) {
     await ctx.reply(`Gagal memuat layanan: ${(e as Error).message}`);
   }
-});
+}
+
+bot.callbackQuery("srv:1", (ctx) => openServer(ctx, "server1"));
+bot.callbackQuery("srv:2", (ctx) => openServer(ctx, "server2"));
 
 bot.callbackQuery(/^svc:page:(\d+)$/, async (ctx) => {
   const page = Number(ctx.match[1]);
@@ -840,13 +919,15 @@ bot.callbackQuery("noop", (ctx) => ctx.answerCallbackQuery());
 
 bot.callbackQuery(/^svc:(\d+)$/, async (ctx) => {
   const svcId = Number(ctx.match[1]);
+  const server = userView.get(ctx.from.id)?.server ?? "server1";
   await ctx.answerCallbackQuery({ text: "⏳ Memuat negara..." });
   try {
-    const services = await loadServices();
+    const services = await loadServices(server);
     const svc = services.find((s) => s.id === svcId);
     if (!svc) return ctx.reply("Layanan tidak ditemukan.");
-    const list = await loadCountryStock(svc.id);
+    const list = await loadCountryStock(server, svc.id);
     countryView.set(ctx.from.id, {
+      server,
       service: { id: svc.id, name: svc.name },
       list,
       page: 1,
@@ -898,16 +979,19 @@ bot.callbackQuery("ctr:back_svc", async (ctx) => {
   if (!view) return ctx.answerCallbackQuery({ text: "Buka ulang menu Order OTP" });
   const pages = Math.max(1, Math.ceil(view.list.length / PAGE_SIZE));
   view.page = 1;
-  await ctx.editMessageText(serviceListText(view.list.length, 1, pages), {
-    parse_mode: "Markdown",
-    reply_markup: serviceListKb(view.list, 1, pages),
-  });
+  await ctx.editMessageText(
+    serviceListText(view.list.length, 1, pages, undefined, view.server),
+    {
+      parse_mode: "Markdown",
+      reply_markup: serviceListKb(view.list, 1, pages),
+    }
+  );
 });
 
 bot.callbackQuery("ctr:back_all", async (ctx) => {
   const view = countryView.get(ctx.from.id);
   if (!view) return ctx.answerCallbackQuery({ text: "Buka ulang menu Order OTP", show_alert: true });
-  const list = await loadCountryStock(view.service.id);
+  const list = await loadCountryStock(view.server, view.service.id);
   countryView.set(ctx.from.id, { ...view, list, page: 1 });
   const pages = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
   await ctx.editMessageText(countryListText(view.service.name, list.length, 1, pages), {
@@ -919,21 +1003,29 @@ bot.callbackQuery("ctr:back_all", async (ctx) => {
 bot.callbackQuery(/^ctr:(\d+):(\d+)$/, async (ctx) => {
   const svcId = Number(ctx.match[1]);
   const ctrId = Number(ctx.match[2]);
+  const server =
+    countryView.get(ctx.from.id)?.server ?? userView.get(ctx.from.id)?.server ?? "server1";
   await ctx.answerCallbackQuery({ text: "⏳ Memuat operator..." });
   try {
-    const services = await loadServices();
+    const services = await loadServices(server);
     const svc = services.find((s) => s.id === svcId);
     if (!svc) return ctx.reply("Layanan tidak ditemukan.");
-    const countries = await loadCountries();
+    const countries = await loadCountries(server);
     const c = countries.find((x) => Number(x.id) === ctrId);
     if (!c) return ctx.reply("Negara tidak ditemukan.");
     const country: CountryItem = { id: Number(c.id), emoji: c.emoji, name: c.name };
-    const ops = await getOperators(country.id, svc.id);
+    const ops = await getOperators(server, country.id, svc.id);
     const list: OperatorItem[] = ops
       .filter((o) => o.operator_id !== null)
       .map((o) => ({ id: Number(o.operator_id), name: o.local_name ?? o.name }));
-    operatorView.set(ctx.from.id, { service: { id: svc.id, name: svc.name }, country, list });
+    operatorView.set(ctx.from.id, {
+      server,
+      service: { id: svc.id, name: svc.name },
+      country,
+      list,
+    });
     countryView.set(ctx.from.id, {
+      server,
       service: { id: svc.id, name: svc.name },
       list: [country],
       page: 1,
@@ -955,11 +1047,11 @@ bot.callbackQuery("opr:back", async (ctx) => {
   if (pv) {
     priceView.delete(uid);
     try {
-      const ops = await getOperators(pv.country.id, pv.service.id);
+      const ops = await getOperators(pv.server, pv.country.id, pv.service.id);
       const list: OperatorItem[] = ops
         .filter((o) => o.operator_id !== null)
         .map((o) => ({ id: Number(o.operator_id), name: o.local_name ?? o.name }));
-      operatorView.set(uid, { service: pv.service, country: pv.country, list });
+      operatorView.set(uid, { server: pv.server, service: pv.service, country: pv.country, list });
       return safeEdit(
         ctx.editMessageText(
           operatorListText(pv.service.name, pv.country.emoji, pv.country.name),
@@ -971,7 +1063,7 @@ bot.callbackQuery("opr:back", async (ctx) => {
   operatorView.delete(uid);
   const view = countryView.get(uid);
   if (!view) return ctx.answerCallbackQuery({ text: "Buka ulang menu Order OTP", show_alert: true });
-  const list = await loadCountryStock(view.service.id).catch(() => view.list);
+  const list = await loadCountryStock(view.server, view.service.id).catch(() => view.list);
   countryView.set(uid, { ...view, list, page: 1 });
   const pages = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
   await ctx.editMessageText(countryListText(view.service.name, list.length, 1, pages), {
@@ -981,6 +1073,7 @@ bot.callbackQuery("opr:back", async (ctx) => {
 });
 
 interface PriceViewState {
+  server: string;
   service: ServiceItem;
   country: CountryItem;
   operatorName: string;
@@ -990,13 +1083,17 @@ interface PriceViewState {
 }
 const priceView = new Map<number, PriceViewState>();
 
+// Kurs USD→IDR untuk server2 (tiger-sms harga mentah USD) — atur di .env
+const USD_IDR_RATE = Number(process.env.USD_IDR_RATE || 16500);
+
 async function loadPrices(
+  server: string,
   svcId: number,
   ctrId: number,
   oprId: number | null
 ): Promise<PriceItem[]> {
-  const all = await loadProducts(svcId);
-  const products = filterProducts(all, ctrId, oprId);
+  const all = await loadProducts(server, svcId);
+  const products = filterProducts(server, all, ctrId, oprId);
   let rs: Awaited<ReturnType<typeof getResellerByUserId>> = null;
   if (OWNER_ID != null) {
     try {
@@ -1005,11 +1102,13 @@ async function loadPrices(
       rs = null;
     }
   }
-  const tiers = await loadTiers("server1"); // tier dari tb_price_tiers (edit via panel)
+  const tiers = await loadTiers(server); // tier dari tb_price_tiers (edit via panel)
   return products
     .filter((p) => p.active && p.available > 0)
     .map((p) => {
-      const calc = calcPrice(p.price, tiers);
+      // server2: modal mentah USD → IDR dulu, baru masuk tier & kalkulasi jual
+      const modalIdr = server === "server2" ? Math.round(p.price * USD_IDR_RATE) : p.price;
+      const calc = calcPrice(modalIdr, tiers);
       const margin = !rs
         ? 0
         : rs.margin_type === "AMOUNT"
@@ -1019,7 +1118,7 @@ async function loadPrices(
             : 0;
       return {
         id: p.id,
-        modal: p.price,
+        modal: modalIdr,
         sell: calc.sell,
         buyerPrice: calc.sell + margin,
         available: p.available,
@@ -1064,23 +1163,26 @@ bot.callbackQuery(/^opr:(\d+):(\d+):(any|\d+)$/, async (ctx) => {
   const ctrId = Number(ctx.match[2]);
   const oprRaw = ctx.match[3];
   const oprId = oprRaw === "any" ? null : Number(oprRaw);
+  const server =
+    countryView.get(ctx.from.id)?.server ?? userView.get(ctx.from.id)?.server ?? "server1";
   await ctx.answerCallbackQuery({ text: "⏳ Memuat harga..." });
   try {
-    const services = await loadServices();
+    const services = await loadServices(server);
     const svc = services.find((s) => s.id === svcId);
     if (!svc) return ctx.answerCallbackQuery({ text: "Layanan tidak ditemukan", show_alert: true });
-    const countries = await loadCountries();
+    const countries = await loadCountries(server);
     const c = countries.find((x) => Number(x.id) === ctrId);
     if (!c) return ctx.answerCallbackQuery({ text: "Negara tidak ditemukan", show_alert: true });
     const country: CountryItem = { id: Number(c.id), emoji: c.emoji, name: c.name };
     let operatorName = "Semua Operator (Acak)";
     if (oprId != null) {
-      const ops = await getOperators(country.id, svc.id);
+      const ops = await getOperators(server, country.id, svc.id);
       const op = ops.find((o) => Number(o.operator_id) === oprId);
       operatorName = op ? (op.local_name ?? op.name) : `Operator ${oprId}`;
     }
-    const list = await loadPrices(svc.id, country.id, oprId);
+    const list = await loadPrices(server, svc.id, country.id, oprId);
     priceView.set(ctx.from.id, {
+      server,
       service: { id: svc.id, name: svc.name },
       country,
       operatorName,
@@ -1185,8 +1287,10 @@ async function executePurchase(
   }
 
   try {
-    const pb = await getProviderBalance();
-    if (pb.balance < modalTotal) {
+    const pb = await getProviderBalance(view.server);
+    // server2: saldo provider USD → bandingkan setara IDR
+    const pbIdr = view.server === "server2" ? pb.balance * USD_IDR_RATE : pb.balance;
+    if (pbIdr < modalTotal) {
       await ctx.reply(systemEmptyText(), {
         parse_mode: "Markdown",
         reply_markup: backToMenuKb,
@@ -1215,7 +1319,7 @@ async function executePurchase(
 
   let created: Awaited<ReturnType<typeof createOrder>>;
   try {
-    created = await createOrder(item.id, qty, batchId);
+    created = await createOrder(view.server, item.id, qty, batchId);
   } catch (e) {
     const err = e as Error & { code?: string };
     await changeBalance(
@@ -1255,7 +1359,7 @@ async function executePurchase(
       batchId,
       {
         userId: user.id,
-        server: "server1",
+        server: view.server,
         providerOrderId: o.id,
         productId: o.product_id,
         serviceId: svcId,
@@ -1266,7 +1370,9 @@ async function executePurchase(
         operatorId: oprId,
         operatorName: view.operatorName,
         phoneNumber: o.phone_number,
-        priceModal: o.amount,
+        // server1: amount provider sudah IDR; server2: mentah USD → IDR (kurs)
+        priceModal:
+          view.server === "server2" ? Math.round(o.amount * USD_IDR_RATE) : o.amount,
         priceSell: item.sell,
         priceReseller: OWNER_ID != null ? unitPrice : null,
         status: o.status === "ACTIVE" ? "ACTIVE" : "PENDING",
@@ -1391,9 +1497,10 @@ bot.callbackQuery(/^dep:(\d+)$/, async (ctx) => {
     return ctx.answerCallbackQuery({ text: "Nominal di luar batas", show_alert: true });
   depState.set(ctx.from.id, { nominal });
   await ctx.answerCallbackQuery();
-  return ctx.editMessageText(depositMethodText(nominal), {
+  const provs = await enabledQrProviders();
+  return ctx.editMessageText(depositMethodText(nominal, provs.length > 0), {
     parse_mode: "Markdown",
-    reply_markup: depositMethodKb,
+    reply_markup: depositMethodKb(provs),
   });
 });
 
@@ -1421,18 +1528,24 @@ bot.callbackQuery("dep:back", async (ctx) => {
     parse_mode: "Markdown",
     reply_markup: depositNominalKb(),
   });
-  return ctx.editMessageText(await renderMenu(ctx.from), {
-    parse_mode: "Markdown",
-    reply_markup: await menuKb(),
-  });
+  return editMenu(ctx, ctx.from);
 });
 
-bot.callbackQuery("dep:pay", async (ctx) => {
+bot.callbackQuery(/^dep:pay(?::([\w-]+))?$/, async (ctx) => {
   const st = depState.get(ctx.from.id);
   if (!st) return ctx.answerCallbackQuery({ text: "Sesi berakhir, pilih nominal ulang", show_alert: true });
-  const pg = getPgAdapter();
+  // Provider dipilih dari tombol (tb_provider) — default provider aktif pertama
+  const reqCode = ctx.match[1] ?? null;
+  const provs = await enabledQrProviders();
+  const p = reqCode ? provs.find((x) => x.code === reqCode) : provs[0];
+  if (!p)
+    return ctx.answerCallbackQuery({ text: "⚠️ QRIS sedang maintenance — metode tidak tersedia", show_alert: true });
+  const pg = getPgAdapterFor(p.code);
+  if (!pg)
+    return ctx.answerCallbackQuery({ text: `⚠️ QRIS ${p.name} sedang maintenance — backend belum terpasang`, show_alert: true });
   const cfgErr = pg.configError();
-  if (cfgErr) return ctx.answerCallbackQuery({ text: cfgErr, show_alert: true });
+  if (cfgErr)
+    return ctx.answerCallbackQuery({ text: `⚠️ QRIS ${p.name} sedang maintenance: ${cfgErr}`, show_alert: true });
   await ctx.answerCallbackQuery({ text: "⏳ Membuat QRIS..." });
 
   const from = ctx.from;
@@ -1696,9 +1809,10 @@ bot.on("message:text", async (ctx) => {
       return;
     }
     depState.set(id, { nominal: n });
-    await ctx.reply(depositMethodText(n), {
+    const provs = await enabledQrProviders();
+    await ctx.reply(depositMethodText(n, provs.length > 0), {
       parse_mode: "Markdown",
-      reply_markup: depositMethodKb,
+      reply_markup: depositMethodKb(provs),
     });
     return;
   }
@@ -1723,7 +1837,7 @@ bot.on("message:text", async (ctx) => {
   awaitingSearch.delete(id);
   const q = ctx.message.text.trim();
   if (!q) return;
-  const all = await loadServices();
+  const all = await loadServices(userView.get(id)?.server ?? "server1");
   const list = all
     .filter((s) => s.name.toLowerCase().includes(q.toLowerCase()))
     .map((s) => ({ id: s.id, name: s.name }));
@@ -1736,14 +1850,26 @@ bot.on("message:text", async (ctx) => {
 bot.callbackQuery("svc:back_all", async (ctx) => {
   const view = userView.get(ctx.from.id);
   if (!view) return ctx.answerCallbackQuery({ text: "Buka ulang menu Order OTP" });
-  view.list = orderServiceList((await loadServices()).map((s) => ({ id: s.id, name: s.name })));
+  view.list = orderServiceList(
+    (await loadServices(view.server)).map((s) => ({ id: s.id, name: s.name })),
+    view.server === "server2" ? "tigersms" : undefined
+  );
   view.page = 1;
   view.query = undefined;
   await ctx
-    .editMessageText(serviceListText(view.list.length, 1, Math.max(1, Math.ceil(view.list.length / PAGE_SIZE))), {
-      parse_mode: "Markdown",
-      reply_markup: serviceListKb(view.list, 1, Math.max(1, Math.ceil(view.list.length / PAGE_SIZE))),
-    })
+    .editMessageText(
+      serviceListText(
+        view.list.length,
+        1,
+        Math.max(1, Math.ceil(view.list.length / PAGE_SIZE)),
+        undefined,
+        view.server
+      ),
+      {
+        parse_mode: "Markdown",
+        reply_markup: serviceListKb(view.list, 1, Math.max(1, Math.ceil(view.list.length / PAGE_SIZE))),
+      }
+    )
     .catch(() => {});
 });
 
@@ -1845,7 +1971,7 @@ async function depositHistoryView(userId: number, page: number) {
     })
   );
   return {
-    text: `💳 *HISTORY DEPOSIT*\n\n${items.join("\n\n")}`,
+    text: `💷 *HISTORY DEPOSIT*\n\n${items.join("\n\n")}`,
     kb: historyDepositKb(page, totalPages),
   };
 }
@@ -1884,10 +2010,7 @@ bot.callbackQuery("hdep:p", (ctx) => ctx.answerCallbackQuery());
 
 bot.callbackQuery("back_menu", async (ctx) => {
   clearResellerInput(ctx.from.id);
-  return ctx.editMessageText(await renderMenu(ctx.from), {
-    parse_mode: "Markdown",
-    reply_markup: await menuKb(),
-  });
+  return editMenu(ctx, ctx.from);
 });
 
 bot.on("callback_query:data", async (ctx) => {
