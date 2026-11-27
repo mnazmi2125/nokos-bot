@@ -15,7 +15,8 @@ const CLIENT_ID = 'go-biz-web-new';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '../../../../');
-const CACHE_FILE = path.join(PROJECT_ROOT, '.gopay_cache.json');
+/** Path .gopay_cache.json — di-export agar adapter bot tahu kapan file berubah (reload sesi). */
+export const CACHE_FILE = path.join(PROJECT_ROOT, '.gopay_cache.json');
 const ENV_FILE   = path.join(PROJECT_ROOT, '.env');
 
 /**
@@ -152,13 +153,16 @@ async function loginWithPassword(email, password) {
 }
 
 /**
- * Login via nomor HP dan OTP (SMS).
- * @param {string} phoneNumber   - Nomor HP format 08xxxxxxxx atau +628xxxxxxxx
- * @param {Function} getOtpFn    - Async callback yang mengembalikan string kode OTP.
- *                                  Jika null, akan meminta input dari terminal (readline).
- * @returns {{ access_token, refresh_token, expires_in }}
+ * FASE 1 — Request OTP login (kirim SMS).
+ * Bisa dipanggil kapan pun: token lama expired maupun belum.
+ * @param {string} phoneNumber - Nomor HP format 08xxxxxxxx / 628xxxxxxxx / +628xxxxxxxx
+ * @returns {{ phone: string, otpToken: string|null, uniqueId: string }}
+ *   phone      - nomor ternormalisasi (8xxxxxxxxx) untuk dipakai saat verifikasi
+ *   otpToken   - token sementara dari response; null bila tidak dikirim provider
+ *   uniqueId   - uniqueid sesi request INI — wajib dipakai ulang saat verifikasi
+ *                (GoPay mengikat otp_token ke uniqueid; beda uniqueid → ditolak)
  */
-async function loginWithOtp(phoneNumber, getOtpFn = null) {
+async function requestOtpStep(phoneNumber) {
    const uniqueId = generateUUID();
    const headers  = getAuthHeaders(uniqueId);
 
@@ -173,7 +177,6 @@ async function loginWithOtp(phoneNumber, getOtpFn = null) {
 
    console.log(`[Auth] Mengirim OTP ke nomor: +62${normalizedPhone}`);
 
-   // Step 1: Request OTP
    const curlArgsRequest = ['-4', '-s', '-X', 'POST', `${BASE_URL}/goid/login/request`];
    Object.entries(headers).forEach(([k, v]) => curlArgsRequest.push('-H', `${k}: ${v}`));
    curlArgsRequest.push('--data-raw', JSON.stringify({
@@ -195,45 +198,39 @@ async function loginWithOtp(phoneNumber, getOtpFn = null) {
       throw new Error(`Request OTP gagal: ${reqData.errors[0].message}`);
    }
 
-   // Ekstrak otp_token dari response (dibutuhkan saat verifikasi)
+   // otp_token dibutuhkan saat verifikasi (fase 2)
    const responseData = reqData.data || reqData;
    const otpToken = responseData.otp_token || responseData.token || null;
 
    console.log('[Auth] OTP telah dikirim. Menunggu kode OTP...');
+   return { phone: normalizedPhone, otpToken, uniqueId };
+}
 
-   // Step 2: Dapatkan kode OTP
-   let otpCode;
-   if (typeof getOtpFn === 'function') {
-      otpCode = await getOtpFn(normalizedPhone);
-   } else {
-      // Fallback: baca dari terminal via readline
-      otpCode = await new Promise((resolve) => {
-         const rl = readline.createInterface({
-            input: process.stdin,
-            output: process.stdout
-         });
-         rl.question(`[Auth] Masukkan kode OTP untuk ${normalizedPhone}: `, (answer) => {
-            rl.close();
-            resolve(answer.trim());
-         });
-      });
-   }
-
-   if (!otpCode) {
+/**
+ * FASE 2 — Verifikasi kode OTP → access token.
+ * @param {string} phone      - nomor ternormalisasi dari requestOtpStep
+ * @param {string|null} otpToken - otp_token dari requestOtpStep (boleh null)
+ * @param {string} otpCode    - kode OTP dari SMS
+ * @param {string} uniqueId   - uniqueId YANG SAMA dengan requestOtpStep (wajib)
+ * @returns {{ access_token, refresh_token, expires_in }}
+ */
+async function verifyOtpStep(phone, otpToken, otpCode, uniqueId) {
+   if (!otpCode || !String(otpCode).trim()) {
       throw new Error('[Auth] Kode OTP tidak boleh kosong.');
    }
 
+   const headers = getAuthHeaders(uniqueId);
+
    console.log('[Auth] Memvalidasi kode OTP...');
 
-   // Step 3: Tukar OTP dengan access token
    const curlArgsToken = ['-4', '-s', '-X', 'POST', `${BASE_URL}/goid/token`];
    Object.entries(headers).forEach(([k, v]) => curlArgsToken.push('-H', `${k}: ${v}`));
    curlArgsToken.push('--data-raw', JSON.stringify({
       client_id: CLIENT_ID,
       grant_type: 'otp',
       data: {
-         otp: otpCode,
-         ...(otpToken ? { otp_token: otpToken } : { phone_number: normalizedPhone })
+         otp: String(otpCode).trim(),
+         ...(otpToken ? { otp_token: otpToken } : { phone_number: phone })
       }
    }));
 
@@ -254,6 +251,38 @@ async function loginWithOtp(phoneNumber, getOtpFn = null) {
       refresh_token: tokenData.refresh_token,
       expires_in: tokenData.expires_in
    };
+}
+
+/**
+ * Login via nomor HP dan OTP (SMS) — kompatibel lama: request + tunggu kode + verifikasi.
+ * @param {string} phoneNumber   - Nomor HP format 08xxxxxxxx atau +628xxxxxxxx
+ * @param {Function} getOtpFn    - Async callback yang mengembalikan string kode OTP.
+ *                                  Jika null, akan meminta input dari terminal (readline).
+ * @returns {{ access_token, refresh_token, expires_in }}
+ */
+async function loginWithOtp(phoneNumber, getOtpFn = null) {
+   // Fase 1: request SMS
+   const { phone, otpToken, uniqueId } = await requestOtpStep(phoneNumber);
+
+   // Fase 2: dapatkan kode OTP
+   let otpCode;
+   if (typeof getOtpFn === 'function') {
+      otpCode = await getOtpFn(phone);
+   } else {
+      // Fallback: baca dari terminal via readline
+      otpCode = await new Promise((resolve) => {
+         const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout
+         });
+         rl.question(`[Auth] Masukkan kode OTP untuk ${phone}: `, (answer) => {
+            rl.close();
+            resolve(answer.trim());
+         });
+      });
+   }
+
+   return verifyOtpStep(phone, otpToken, otpCode, uniqueId);
 }
 
 async function getUserMerchants(accessToken) {
@@ -282,6 +311,8 @@ export default class GoPayMerchant {
     * @param {string}   [options.loginMethod]  - 'password' | 'otp' (default: auto-detect dari .env)
     * @param {string}   [options.phone]        - Nomor HP untuk login OTP (override GOPAY_PHONE di .env)
     * @param {Function} [options.otpCallback]  - Async fn(phoneNumber) => otpCode (opsional, default: readline terminal)
+    * @param {boolean}  [options.autoLogin]    - false = init() TIDAK pernah auto-login (lempar TOKEN_EXPIRED);
+    *                                            dipakai bot: SMS OTP hanya diminta dari panel.
     */
    constructor(options = {}) {
       this.token        = options.token        || null;
@@ -289,7 +320,9 @@ export default class GoPayMerchant {
       this.loginMethod  = options.loginMethod  || null;  // null = auto-detect
       this.phone        = options.phone        || null;
       this.otpCallback  = options.otpCallback  || null;
+      this.autoLogin    = options.autoLogin !== false;    // default true (gobiz-test tetap kompatibel)
       this._initialized = false;
+      this._pendingOtp  = null; // { phone, otpToken, at } — state login OTP 2 fase (panel)
    }
 
    async _isTokenValid(token) {
@@ -357,6 +390,10 @@ export default class GoPayMerchant {
       }
 
       if (!this.token || !(await this._isTokenValid(this.token))) {
+         if (!this.autoLogin) {
+            // Mode bot: JANGAN pernah kirim OTP sendiri — arahkan ke panel.
+            throw new Error('TOKEN_EXPIRED: token GoPay tidak valid. Minta OTP baru dari panel (QRIS Provider → Minta OTP).');
+         }
          console.log('[GoPayMerchant] Token tidak valid atau belum ada, login ulang...');
          await this._doLogin();
       }
@@ -397,6 +434,83 @@ export default class GoPayMerchant {
       }
 
       this._initialized = true;
+   }
+
+   // ── Login OTP 2 FASE (dipakai panel) ───────────────────────────────
+   // Fase 1: kirim request SMS. TIDAK mengubah token yang sedang berjalan —
+   // aman dipanggil kapan pun (expired maupun belum).
+
+   /**
+    * Fase 1 — Minta OTP login GoPay.
+    * @returns {{ phone: string, pending: boolean, requestedAt: number }}
+    */
+   async requestOtpLogin() {
+      const env = loadEnv();
+      const phone = this.phone || env.GOPAY_PHONE;
+      if (!phone) {
+         throw new Error('Nomor HP belum diisi. Set GOPAY_PHONE di .env.');
+      }
+
+      const { phone: normalized, otpToken, uniqueId } = await requestOtpStep(phone);
+      this._pendingOtp = { phone: normalized, otpToken, uniqueId, at: Date.now() };
+      console.log('[GoPayMerchant] OTP login diminta — menunggu kode dari panel.');
+
+      return { phone: normalized, pending: true, requestedAt: this._pendingOtp.at };
+   }
+
+   /**
+    * Fase 2 — Verifikasi kode OTP dari panel → token baru → tulis .gopay_cache.json.
+    * Setelah ini proses lain (bot) yang membaca cache akan memakai sesi baru.
+    * @param {string} code - kode OTP dari SMS
+    * @returns {{ access_token, refresh_token, expires_in }}
+    */
+   async completeOtpLogin(code) {
+      if (!this._pendingOtp) {
+         throw new Error('Belum ada permintaan OTP. Klik "Minta OTP" terlebih dahulu.');
+      }
+
+      const authData = await verifyOtpStep(
+         this._pendingOtp.phone,
+         this._pendingOtp.otpToken,
+         code,
+         this._pendingOtp.uniqueId // uniqueid sama dengan saat request — wajib
+      );
+      this.token = authData.access_token;
+      this._pendingOtp = null;
+      this._initialized = false; // paksa init() jalan ulang → deteksi merchant ID sesi baru
+
+      const cache = readCache();
+      cache.gopay_token = this.token;
+      writeCache(cache);
+
+      console.log('[GoPayMerchant] Login OTP via panel berhasil — sesi baru tersimpan ke cache.');
+      return authData;
+   }
+
+   /**
+    * Status sesi untuk panel — TANPA memicu login otomatis.
+    * @returns {{ hasToken: boolean, valid: boolean, merchantId: string|null,
+    *             pendingOtp: boolean, pendingPhone: string|null, pendingAgeSec: number|null }}
+    */
+   async sessionStatus() {
+      const cache = readCache();
+      const token = this.token || cache.gopay_token || null;
+
+      let valid = false;
+      if (token) {
+         try { valid = await this._isTokenValid(token); } catch { valid = false; }
+      }
+
+      return {
+         hasToken: !!token,
+         valid,
+         merchantId: this.merchantId || cache.gopay_merchant_id || null,
+         pendingOtp: !!this._pendingOtp,
+         pendingPhone: this._pendingOtp ? this._pendingOtp.phone : null,
+         pendingAgeSec: this._pendingOtp
+            ? Math.round((Date.now() - this._pendingOtp.at) / 1000)
+            : null
+      };
    }
 
    async getHistory({ days = 1, size = 50 } = {}) {

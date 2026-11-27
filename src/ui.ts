@@ -14,7 +14,7 @@ function buildMenu(csContact?: string | null): InlineKeyboard {
     .text(" Order OTP", "order").success()
     .text(" Order Noktel", "noktel").primary()
     .row()
-    .text(" Suntik Followers", "suntik_followers").success()
+    .text(" Suntik Follw/Subs", "suntik_followers").success()
     .text(" Deposit", "deposit").primary()
     .row()
     .text(" Histori Order", "hist_order").success()

@@ -118,7 +118,7 @@ import {
   getUserDepositsPaged,
 } from "./db/deposits.js";
 import { getPgAdapter, getPgAdapterFor, DEPOSIT_EXPIRE_MIN } from "./pg/index.js";
-import { setOtpNotifier, deliverOtpCode, gopayHealth } from "./pg/qris/gopay.js";
+import { setOtpNotifier, gopayHealth } from "./pg/qris/gopay.js";
 import { qrPhotoSource } from "./pg/qr.js";
 import { startPoller, cancelOrderHandler, finishOrderHandler } from "./poller.js";
 
@@ -127,7 +127,7 @@ if (!token) throw new Error("BOT_TOKEN belum diisi di .env");
 
 const bot = new Bot(token);
 
-// Relay OTP login GoPay: saat token habis, bot DM admin meminta kode OTP
+// Notif status GoPay (expired/gagal) → DM admin. Login OTP HANYA dari panel.
 setOtpNotifier(async (msg) => {
   const admin = Number(process.env.GOPAY_OTP_ADMIN ?? 0);
   if (admin) await bot.api.sendMessage(admin, msg, { parse_mode: "HTML" });
@@ -468,20 +468,6 @@ bot.command("help", async (ctx) =>
 bot.callbackQuery("help", async (ctx) =>
   ctx.editMessageText(helpTextFor(await activeCsContact()), { parse_mode: "Markdown", reply_markup: backMenu })
 );
-
-// Relay OTP login GoPay — hanya diterima dari GOPAY_OTP_ADMIN
-bot.command("gopayotp", async (ctx) => {
-  if (!ctx.from) return;
-  const admin = Number(process.env.GOPAY_OTP_ADMIN ?? 0);
-  if (!admin || ctx.from.id !== admin) return; // bukan admin → diam
-  const code = ctx.match.trim();
-  if (!/^\d{4,8}$/.test(code)) return ctx.reply("Format: /gopayotp 123456");
-  return ctx.reply(
-    deliverOtpCode(code)
-      ? "✅ Kode diterima — memverifikasi login GoPay..."
-      : "Tidak ada login yang sedang menunggu kode."
-  );
-});
 
 async function getResellerView(
   telegramId: number

@@ -5,10 +5,22 @@ import session from "express-session";
 import mysql from "mysql2/promise";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
+import GoPayMerchant from "../src/pg/qris/vendor/gobiz.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = process.env.PANEL_PORT || 3001;
+
+// ── Sesi GoPay Merchant — login OTP 2 fase dari panel ─────────────────
+// Satu instance untuk seluruh proses panel. otpCallback sengaja dibuat SELALU
+// error supaya init() tidak pernah jatuh ke readline terminal (panel tanpa TTY).
+const gopayMerchant = new GoPayMerchant({
+  otpCallback: async () => {
+    throw new Error("Login otomatis dinonaktifkan di panel — gunakan tombol Minta OTP.");
+  },
+});
+let gopayLastOtpAt = 0; // cooldown anti-throttle SMS
+const OTP_COOLDOWN_MS = 60_000;
 
 if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL belum diisi di .env");
 if (!process.env.ADMIN_USER || !process.env.ADMIN_PASS) throw new Error("ADMIN_USER/ADMIN_PASS belum diisi di .env");
@@ -313,6 +325,45 @@ app.get("/api/alerts", requireAuth, async (req, res) => {
     const wd = await query("SELECT COUNT(*) AS c FROM tb_withdrawals WHERE status='PENDING'");
     if (wd[0]?.c > 0) items.push({ level: "info", text: `${wd[0].c} withdraw menunggu konfirmasi Anda`, at: null });
     res.json(items);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ── GoPay: status sesi / minta OTP / verifikasi OTP (login 2 fase) ──
+// GET  → status sesi (tanpa memicu login otomatis)
+app.get("/api/gopay/session", requireAuth, async (req, res) => {
+  try {
+    res.json(await gopayMerchant.sessionStatus());
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// POST → fase 1: kirim request SMS OTP (cooldown 60 dtk anti-throttle GoPay)
+app.post("/api/gopay/request-otp", requireAuth, async (req, res) => {
+  try {
+    const wait = OTP_COOLDOWN_MS - (Date.now() - gopayLastOtpAt);
+    if (wait > 0) {
+      return res.status(429).json({ error: `Tunggu ${Math.ceil(wait / 1000)} detik lagi sebelum minta OTP (anti-throttle).` });
+    }
+    const r = await gopayMerchant.requestOtpLogin();
+    gopayLastOtpAt = Date.now();
+    res.json(r);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// POST → fase 2: verifikasi kode → token baru → tulis .gopay_cache.json
+// (bot membaca ulang file cache → QRIS normal lagi dengan sesi baru)
+app.post("/api/gopay/submit-otp", requireAuth, async (req, res) => {
+  try {
+    const code = String(req.body?.code || "").trim();
+    if (!code) return res.status(400).json({ error: "Kode OTP tidak boleh kosong." });
+
+    await gopayMerchant.completeOtpLogin(code);
+    // Muat ulang sesi baru (deteksi merchant ID bila perlu). Gagal di sini TIDAK
+    // membatalkan — token sudah tersimpan ke cache.
+    let initError = null;
+    try { await gopayMerchant.init(); } catch (e) { initError = e.message; }
+
+    const st = await gopayMerchant.sessionStatus();
+    res.json({ ...st, initError });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

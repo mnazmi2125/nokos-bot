@@ -41,6 +41,26 @@
     Provider ON = tombol QRIS muncul di menu Deposit bot. Kalau semua OFF, menu Deposit disembunyikan.
     Kredensial/API key tetap di file <b>.env</b> (tidak disimpan di database).
   </div>
+
+  <!-- ── Sesi GoPay (login OTP 2 fase) ── -->
+  <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border)">
+    <div class="section-title">🔑 Sesi GoPay Merchant</div>
+    <div id="gopayStatus" class="anchor" style="margin-bottom:10px">Memuat status sesi...</div>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <button class="btn btn-primary" id="btnReqOtp">🔁 Minta OTP</button>
+      <input id="otpCode" type="text" inputmode="numeric" maxlength="8" placeholder="Kode OTP dari SMS"
+             style="padding:7px 10px;border:1px solid var(--border);border-radius:6px;width:160px">
+      <button class="btn" id="btnSubmitOtp">✅ Verifikasi &amp; Simpan</button>
+    </div>
+    <div id="gopayMsg" class="anchor" style="margin-top:8px"></div>
+
+    <div class="anchor" style="margin-top:10px">
+      Berlaku saat token expired <b>maupun belum</b>. Klik <b>Minta OTP</b> → SMS masuk ke nomor GoPay →
+      isi kode → <b>Verifikasi</b>. Sesi baru otomatis dipakai bot untuk deteksi pembayaran QRIS (≤ 6 detik).
+      Kalau SMS tidak datang, klik <b>Minta OTP</b> lagi setelah 60 detik.
+    </div>
+  </div>
 </div>
 </main>
 </div>
@@ -72,7 +92,93 @@ async function setSort(id, val) {
   load();
 }
 
+// ── Sesi GoPay (login OTP 2 fase) ──
+// fetch langsung (bukan api()) supaya pesan error dari server ikut tampil.
+async function gfetch(path, method = "GET", body) {
+  const res = await fetch(API + path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(j.error || ("HTTP " + res.status));
+  return j;
+}
+
+function gopayMsg(text, isErr = false) {
+  const el = document.getElementById("gopayMsg");
+  el.textContent = text || "";
+  el.style.color = isErr ? "#dc2626" : "#166534";
+}
+
+async function loadGopay() {
+  const el = document.getElementById("gopayStatus");
+  try {
+    const s = await gfetch("/gopay/session");
+    let html;
+    if (s.pendingOtp) {
+      html = `<span class="badge PENDING">⏳ MENUNGGU OTP</span> Kode dikirim ke <b>+62${s.pendingPhone}</b> — menunggu <b>${s.pendingAgeSec}s</b>. Isi kode di bawah.`;
+    } else if (s.valid) {
+      html = `<span class="badge ACTIVE">🟢 SESI AKTIF</span> Merchant <b>${s.merchantId || "-"}</b> — QRIS berjalan normal.`;
+    } else if (s.hasToken) {
+      html = `<span class="badge EXPIRED">🔴 TOKEN EXPIRED</span> Klik <b>Minta OTP</b> untuk login ulang.`;
+    } else {
+      html = `<span class="badge CANCELED">⚪ BELUM ADA SESI</span> Klik <b>Minta OTP</b> untuk login.`;
+    }
+    el.innerHTML = html;
+  } catch (e) {
+    el.innerHTML = `<span class="badge FAILED">ERROR</span> ${e.message}`;
+  }
+}
+
+async function requestOtp() {
+  const btn = document.getElementById("btnReqOtp");
+  btn.disabled = true;
+  gopayMsg("Mengirim request OTP ke GoPay...");
+  try {
+    const r = await gfetch("/gopay/request-otp", "POST");
+    gopayMsg(`✅ SMS OTP dikirim ke +62${r.phone}. Masukkan kode dalam beberapa menit.`);
+    loadGopay();
+  } catch (e) {
+    gopayMsg("❌ " + e.message, true);
+  } finally {
+    setTimeout(() => (btn.disabled = false), 3000);
+  }
+}
+
+async function submitOtp() {
+  const input = document.getElementById("otpCode");
+  const code = input.value.trim();
+  if (!code) return gopayMsg("Masukkan kode OTP dulu.", true);
+
+  const btn = document.getElementById("btnSubmitOtp");
+  btn.disabled = true;
+  gopayMsg("Memverifikasi kode...");
+  try {
+    const r = await gfetch("/gopay/submit-otp", "POST", { code });
+    input.value = "";
+    if (r.valid) {
+      gopayMsg(`✅ Sesi baru tersimpan — QRIS aktif kembali (merchant ${r.merchantId || "-"}).`);
+    } else {
+      gopayMsg("⚠️ Token tersimpan tapi belum terverifikasi: " + (r.initError || "cek log panel"), true);
+    }
+    loadGopay();
+  } catch (e) {
+    gopayMsg("❌ " + e.message + " — klik Minta OTP lagi bila kode kedaluwarsa.", true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+document.getElementById("btnReqOtp").addEventListener("click", requestOtp);
+document.getElementById("btnSubmitOtp").addEventListener("click", submitOtp);
+document.getElementById("otpCode").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") submitOtp();
+});
+
 load();
+loadGopay();
 </script>
 </body>
 </html>
