@@ -205,7 +205,7 @@ export function serviceListText(
 ): string {
   const serverLabel =
     server === "server2"
-      ? `🖥 *Server :* Server 2 (Tiger SMS)
+      ? `🖥 *Server :* Server 2
 
 *Katalog Internasional:* Stok global, harga USD. (${total} layanan)`
       : `🖥 *Server :* Server 1
