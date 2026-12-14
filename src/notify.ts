@@ -1,7 +1,7 @@
 // Notifikasi publik (history transaksi & deposit) ke channel/grup Telegram.
 // Aktif bila NOTIFY_CHANNEL_ID diisi di .env — kosong = fitur mati.
 // Nomor HP pembeli disensor (4 digit awal + **** + 4 digit akhir) demi keamanan publik.
-import { Bot } from "grammy";
+import { Bot, InlineKeyboard } from "grammy";
 import type { DbOrder } from "./db/orders.js";
 import type { DbDeposit } from "./db/deposits.js";
 
@@ -85,6 +85,74 @@ export async function notifyOrder(
     await send(bot, text);
   } catch (e) {
     console.warn("[notify] order gagal dikirim:", (e as Error).message);
+  }
+}
+
+/**
+ * Notifikasi INTERNAL khusus owner (channel terpisah dari notif publik).
+ * Dipicu saat saldo provider kurang → order antri (WAITING_FUNDS).
+ * Sertakan nama user pembeli (boleh — channel ini private owner, bukan publik).
+ * Tombol: Kirim Sekarang (T3) / Batalkan + refund user.
+ *
+ * .env: OWNER_ALERT_CHANNEL_ID=-100xxxx  (kosong = fitur mati)
+ */
+export function ownerAlertEnabled(): boolean {
+  const t = process.env.OWNER_ALERT_CHANNEL_ID?.trim();
+  if (!t) return false;
+  if (t.startsWith("-") || t.startsWith("@")) return true;
+  console.warn("[notify] OWNER_ALERT_CHANNEL_ID tidak valid (pakai -100xxx atau @username)");
+  return false;
+}
+
+/** Nama tampil user pembeli: "Nama (@username)" atau "Nama". */
+function userLabel(u: { firstName?: string | null; lastName?: string | null; username?: string | null }): string {
+  const name = [u.firstName, u.lastName].filter(Boolean).join(" ") || "User";
+  return u.username ? `${name} (@${u.username})` : name;
+}
+
+export async function notifySmmWaitingFunds(
+  bot: Bot | null,
+  o: {
+    id: number;
+    service_name: string;
+    quantity: number;
+    price_sell: number;
+    price_modal?: number;
+    balanceProvider?: number;
+    user: { firstName?: string | null; lastName?: string | null; username?: string | null };
+  }
+): Promise<void> {
+  if (!bot || !ownerAlertEnabled()) return;
+  try {
+    const lines = [
+      `⚠️ <b>ORDER ANTRI — SALDO PROVIDER KURANG</b>`,
+      HR,
+      `🤖 BOT: ${senderLabel()}`,
+      `👤 USER: ${esc(userLabel(o.user))}`,
+      `🆔 ORDER ID: <code>#${o.id}</code>`,
+      `📸 LAYANAN: ${esc(o.service_name)}`,
+      `🔢 JUMLAH: ${o.quantity.toLocaleString("id-ID")}`,
+      `💰 HARGA JUAL: Rp ${o.price_sell.toLocaleString("id-ID")}`,
+      `🏦 HARGA PROVIDER: Rp ${(o.price_modal ?? 0).toLocaleString("id-ID")}`,
+      o.balanceProvider != null
+        ? `💳 SALDO PROVIDER: Rp ${o.balanceProvider.toLocaleString("id-ID")}`
+        : `💳 SALDO PROVIDER: tidak terbaca`,
+      HR,
+      `Saldo provider belum mencukupi — deposit dulu, lalu kirim ulang (FIFO).`,
+    ];
+    const kb = new InlineKeyboard()
+      .text("▶️ Kirim Sekarang", `smmq:send:${o.id}`).success()
+      .row()
+      .text("❌ Batalkan (refund user)", `smmq:cancel:${o.id}`).danger();
+    // WAJIB pakai bot yang sama dengan yang memproses callback (BOT_TOKEN) —
+    // kalau pakai resolveSender(NOTIFY_BOT_TOKEN), tombol dikirim ke bot lain
+    // sehingga callback tidak pernah sampai ke handler di bot ini.
+    await bot.api.sendMessage(process.env.OWNER_ALERT_CHANNEL_ID!.trim(), lines.join("\n"), {
+      parse_mode: "HTML",
+      reply_markup: kb,
+    });
+  } catch (e) {
+    console.warn("[notify] notif owner (kurang saldo) gagal:", (e as Error).message);
   }
 }
 

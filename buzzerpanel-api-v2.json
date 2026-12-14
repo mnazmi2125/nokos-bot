@@ -1,0 +1,249 @@
+{
+  "api": {
+    "name": "BuzzerPanel API",
+    "version": "v2",
+    "description": "API format standar SMM panel, kompatibel dengan script reseller PerfectPanel dan sejenisnya. API v1 lama tetap berjalan.",
+    "url": "https://buzzerpanel.id/api/v2",
+    "docs_v1": "https://buzzerpanel.id/api/documentation.php",
+    "method": "POST",
+    "request_content_types": [
+      "application/x-www-form-urlencoded",
+      "multipart/form-data",
+      "application/json"
+    ],
+    "response_format": "JSON",
+    "error_format": { "error": "pesan" },
+    "currency": "IDR"
+  },
+  "authentication": {
+    "credential": "API key (tanpa secret key)",
+    "methods": [
+      { "location": "body", "name": "key", "format": "API_KEY_ANDA", "note": "Cara standar" },
+      { "location": "header", "name": "X-API-Key", "format": "API_KEY_ANDA" },
+      { "location": "header", "name": "Authorization", "format": "Bearer API_KEY_ANDA" }
+    ],
+    "rules": [
+      "Parameter lain (action, dst.) tetap dikirim di body.",
+      "Key di URL (?key=) tidak diterima.",
+      "Key di body dan header tidak boleh berbeda.",
+      "Key lama tidak berlaku bila membuat key baru."
+    ]
+  },
+  "rate_limits": {
+    "requests_per_minute_per_key": 3000,
+    "orders_add_per_minute": 600,
+    "exceeded_http_status": 429
+  },
+  "agent_rules": [
+    "Selalu gunakan POST.",
+    "Baca API key dari environment variable, jangan ditulis langsung di kode.",
+    "Periksa field 'error' pada setiap respon, termasuk error per item pada respon multi.",
+    "action=add memotong saldo. Selalu kirim idempotency_key yang unik per order.",
+    "Bila add timeout atau koneksi putus, jangan buat order baru: kirim ulang dengan idempotency_key yang sama atau cek riwayat order.",
+    "Bila muncul 'Internal error, check your order list before retrying', cek riwayat order sebelum mengulang add.",
+    "Parameter drip-feed (runs, interval) tidak didukung.",
+    "Layanan type 'Custom Comments Package' belum bisa dipesan lewat API."
+  ],
+  "actions": {
+    "services": {
+      "description": "Daftar semua layanan aktif beserta harga dan kecepatan rata-rata.",
+      "parameters": {
+        "key": { "type": "string", "required": true },
+        "action": { "type": "string", "required": true, "value": "services" }
+      },
+      "request_example": { "key": "API_KEY_ANDA", "action": "services" },
+      "response_type": "array",
+      "response_fields": {
+        "service": "ID layanan, dipakai saat add.",
+        "name": "Nama layanan.",
+        "category": "Kategori layanan.",
+        "type": "Jenis layanan (Default, Custom Comments, Comment Likes, Mentions with Hashtags, Mentions Hashtag, Poll, SEO, Package, Custom Comments Package, dll). Menentukan parameter tambahan pada add.",
+        "rate": "Harga per 1.000 dalam Rupiah, sudah termasuk diskon akun. Untuk layanan paket: harga per paket.",
+        "min": "Jumlah minimal per order.",
+        "max": "Jumlah maksimal per order.",
+        "refill": "Boolean, bergaransi refill atau tidak.",
+        "refill_days": "Lama garansi refill (hari).",
+        "cancel": "Boolean, bisa dibatalkan lewat action cancel atau tidak.",
+        "dripfeed": "Selalu false.",
+        "description": "Catatan layanan.",
+        "average_time_per_1000": "Detik per 1.000 unit, null bila belum ada data.",
+        "average_time_per_order": "Detik per order (ukuran order rata-rata), null bila belum ada data.",
+        "average_time": "Teks kecepatan rata-rata dalam satuan asli layanan, null bila belum ada data.",
+        "average_samples": "Jumlah sampel, null bila belum ada data.",
+        "average_updated_at": "Waktu pesanan terakhir selesai, null bila belum ada data."
+      },
+      "notes": [
+        "Kecepatan dihitung dari semua pesanan sukses yang valid dalam 7 hari terakhir."
+      ],
+      "response_example": [
+        {
+          "service": 1,
+          "name": "Instagram Followers Indonesia",
+          "type": "Default",
+          "category": "Instagram Followers",
+          "rate": "19000.00",
+          "min": "100",
+          "max": "100000",
+          "refill": true,
+          "refill_days": 30,
+          "cancel": false,
+          "description": "Catatan layanan",
+          "average_time_per_1000": 8100,
+          "average_time_per_order": 4050,
+          "average_time": "2 jam 15 menit",
+          "average_samples": 10,
+          "average_updated_at": "2026-11-23 21:40:00"
+        }
+      ]
+    },
+    "add": {
+      "description": "Membuat order baru. Saldo langsung terpotong.",
+      "parameters": {
+        "key": { "type": "string", "required": true },
+        "action": { "type": "string", "required": true, "value": "add" },
+        "service": { "type": "integer", "required": true, "description": "ID layanan." },
+        "link": { "type": "string", "required": true, "description": "Link atau username target." },
+        "quantity": { "type": "integer", "required": "conditional", "description": "Antara min dan max layanan. Custom comments: jumlah mengikuti baris comments. Package: boleh tidak dikirim (otomatis 1 paket) atau diisi 1000." },
+        "idempotency_key": { "type": "string", "required": false, "max_length": 200, "alternative_header": "X-Idempotency-Key", "description": "Sangat disarankan. Kirim ulang dengan key yang sama mengembalikan order yang sama." },
+        "comments": { "type": "string", "required": "conditional", "description": "Layanan komentar custom. Satu komentar per baris (pisahkan dengan \\n)." },
+        "usernames": { "type": "string", "required": "conditional", "description": "Wajib untuk Mentions Custom List, Mentions, dan Mentions with Hashtags. Satu username per baris. Quantity tetap diisi untuk Mentions Custom List dan Mentions." },
+        "username": { "type": "string", "required": "conditional", "description": "Wajib untuk Comment Likes, Comment Replies, Mentions User Followers." },
+        "hashtags": { "type": "string", "required": "conditional", "alias": "hashtag (disebut untuk Mentions Hashtag)", "description": "Wajib untuk Mentions with Hashtags dan Mentions Hashtag." },
+        "keywords": { "type": "string", "required": "conditional", "description": "Wajib untuk SEO." },
+        "media": { "type": "string", "required": "conditional", "description": "Wajib untuk Mentions Media Likers: link media." },
+        "groups": { "type": "string", "required": "conditional", "description": "Wajib untuk Invites from Groups. Satu grup per baris." },
+        "answer_number": { "type": "integer", "required": "conditional", "minimum": 1, "description": "Wajib untuk Poll: nomor jawaban." },
+        "country": { "type": "string", "required": "conditional", "description": "Wajib untuk Web Traffic: kode atau nama negara." },
+        "device": { "type": "integer", "required": "conditional", "description": "Wajib untuk Web Traffic.", "options": { "1": "Desktop", "2": "Android", "3": "iOS", "4": "Campuran seluler", "5": "Campuran seluler & desktop" } },
+        "type_of_traffic": { "type": "integer", "required": "conditional", "description": "Wajib untuk Web Traffic.", "options": { "1": "Kata Kunci Google", "2": "Referrer Kustom", "3": "Tanpa Referrer" } },
+        "google_keyword": { "type": "string", "required": "conditional", "description": "Web Traffic: wajib bila type_of_traffic = 1." },
+        "referring_url": { "type": "string", "required": "conditional", "description": "Web Traffic: wajib bila type_of_traffic = 2." }
+      },
+      "request_examples": [
+        { "key": "API_KEY_ANDA", "action": "add", "service": 1, "link": "https://instagram.com/username", "quantity": 1000 },
+        { "key": "API_KEY_ANDA", "action": "add", "service": 2, "link": "https://instagram.com/p/xxx", "comments": "Keren!\nMantap" }
+      ],
+      "response_example": { "order": 23501 },
+      "error_examples": [
+        { "error": "Saldo tidak cukup" },
+        { "error": "Jumlah minimal 100" },
+        { "error": "Layanan ini wajib diisi username" }
+      ],
+      "notes": [
+        "Bila isian tambahan wajib kosong, saldo tidak dipotong.",
+        "Layanan Package (min = max = 1000 = 1 paket): cukup kirim link.",
+        "Layanan Custom Comments Package sementara belum bisa dipesan lewat API: add mengembalikan error tanpa memotong saldo. Pesan lewat website (menu Pesan Baru)."
+      ]
+    },
+    "status": {
+      "description": "Cek status satu atau banyak order milik akun sendiri.",
+      "parameters": {
+        "key": { "type": "string", "required": true },
+        "action": { "type": "string", "required": true, "value": "status" },
+        "order": { "type": "integer", "required": "wajib bila tanpa orders" },
+        "orders": { "type": "string", "required": "wajib bila tanpa order", "description": "ID dipisah koma.", "max_items": 100 }
+      },
+      "request_examples": [
+        { "key": "API_KEY_ANDA", "action": "status", "order": 23501 },
+        { "key": "API_KEY_ANDA", "action": "status", "orders": "23501,23502,23503" }
+      ],
+      "response_fields": {
+        "charge": "Total biaya order (Rupiah) yang dipotong dari saldo.",
+        "start_count": "Jumlah awal target saat order mulai diproses, 0 bila belum ada.",
+        "status": "Lihat order_statuses.",
+        "remains": "Sisa jumlah yang belum terkirim.",
+        "currency": "Selalu IDR."
+      },
+      "order_statuses": {
+        "Pending": "Order diterima, menunggu dikirim atau diproses provider.",
+        "Processing": "Sedang disiapkan provider.",
+        "In progress": "Sedang berjalan.",
+        "Completed": "Selesai.",
+        "Partial": "Selesai sebagian, saldo untuk sisa (remains) dikembalikan.",
+        "Canceled": "Dibatalkan, saldo dikembalikan."
+      },
+      "response_example_single": { "charge": "1900.00", "start_count": "3572", "status": "Partial", "remains": "157", "currency": "IDR" },
+      "response_example_multi": {
+        "1": { "charge": "1900.00", "start_count": "3572", "status": "Completed", "remains": "0", "currency": "IDR" },
+        "10": { "error": "Incorrect order ID" },
+        "100": { "charge": "950.00", "start_count": "0", "status": "In progress", "remains": "500", "currency": "IDR" }
+      }
+    },
+    "refill": {
+      "description": "Minta refill untuk order layanan bergaransi (refill: true).",
+      "parameters": {
+        "key": { "type": "string", "required": true },
+        "action": { "type": "string", "required": true, "value": "refill" },
+        "order": { "type": "integer", "required": "wajib bila tanpa orders" },
+        "orders": { "type": "string", "required": "wajib bila tanpa order", "description": "ID dipisah koma.", "max_items": 100 }
+      },
+      "request_example": { "key": "API_KEY_ANDA", "action": "refill", "order": 23501 },
+      "response_example_single": { "refill": 1 },
+      "response_example_multi": [
+        { "order": 1, "refill": 1 },
+        { "order": 2, "refill": { "error": "Layanan ini tanpa garansi refill." } }
+      ]
+    },
+    "refill_status": {
+      "description": "Cek status permintaan refill.",
+      "parameters": {
+        "key": { "type": "string", "required": true },
+        "action": { "type": "string", "required": true, "value": "refill_status" },
+        "refill": { "type": "integer", "required": "wajib bila tanpa refills" },
+        "refills": { "type": "string", "required": "wajib bila tanpa refill", "description": "ID refill dipisah koma." }
+      },
+      "request_example": { "key": "API_KEY_ANDA", "action": "refill_status", "refill": 1 },
+      "response_example_single": { "status": "Completed" },
+      "response_example_multi": [
+        { "refill": 1, "status": "Completed" },
+        { "refill": 2, "status": { "error": "Refill not found" } }
+      ]
+    },
+    "cancel": {
+      "description": "Minta pembatalan order (hanya layanan dengan cancel: true). Dana dikembalikan setelah provider membatalkan order.",
+      "parameters": {
+        "key": { "type": "string", "required": true },
+        "action": { "type": "string", "required": true, "value": "cancel" },
+        "orders": { "type": "string", "required": "wajib bila tanpa order", "description": "ID order dipisah koma.", "max_items": 100 },
+        "order": { "type": "integer", "required": false, "description": "Alternatif untuk satu ID." }
+      },
+      "request_example": { "key": "API_KEY_ANDA", "action": "cancel", "orders": "9,2" },
+      "response_example": [
+        { "order": 9, "cancel": 1 },
+        { "order": 2, "cancel": { "error": "Order sudah tidak berjalan." } }
+      ]
+    },
+    "balance": {
+      "description": "Cek saldo akun.",
+      "parameters": {
+        "key": { "type": "string", "required": true },
+        "action": { "type": "string", "required": true, "value": "balance" }
+      },
+      "request_example": { "key": "API_KEY_ANDA", "action": "balance" },
+      "response_example": { "balance": "100000.00", "currency": "IDR" }
+    }
+  },
+  "errors": [
+    { "message": "Invalid API key", "solution": "Key kosong/salah, akun nonaktif, atau key di body dan header berbeda. Salin ulang key dari menu API." },
+    { "message": "Gunakan metode POST", "solution": "Ganti GET menjadi POST." },
+    { "message": "Incorrect request", "solution": "Periksa parameter action (kosong atau salah tulis)." },
+    { "message": "Too many requests", "http_status": 429, "solution": "Tunggu sebentar lalu coba lagi." },
+    { "message": "Too many orders per minute", "http_status": 429, "solution": "Tunggu sebentar lalu coba lagi." },
+    { "message": "Saldo tidak cukup", "solution": "Isi saldo." },
+    { "message": "Layanan tidak ditemukan", "solution": "Ambil ulang daftar dengan action services." },
+    { "message": "Layanan sedang tidak tersedia", "solution": "Ambil ulang daftar dengan action services." },
+    { "message_prefix": "Jumlah minimal", "solution": "Sesuaikan quantity dengan min layanan." },
+    { "message_prefix": "Jumlah maksimal", "solution": "Sesuaikan quantity dengan max layanan." },
+    { "message": "Parameter service dan link/data wajib diisi", "solution": "Lengkapi parameter wajib add." },
+    { "message": "Incorrect order ID", "solution": "ID order salah atau bukan milik akun ini." },
+    { "message": "Drip-feed (runs) is not supported", "solution": "Hapus parameter runs/interval." },
+    { "message": "Maintenance", "http_status": 503, "solution": "Coba lagi nanti." },
+    { "message": "Internal error, check your order list before retrying", "solution": "Cek riwayat order sebelum mengulang add, atau pakai idempotency_key." }
+  ],
+  "code_examples": {
+    "curl_body_key": "curl -X POST 'https://buzzerpanel.id/api/v2' -d 'key=API_KEY_ANDA' -d 'action=status' -d 'order=23501'",
+    "curl_header_key": "curl -X POST 'https://buzzerpanel.id/api/v2' -H 'X-API-Key: API_KEY_ANDA' -d 'action=balance'",
+    "curl_json": "curl -X POST 'https://buzzerpanel.id/api/v2' -H 'Content-Type: application/json' -d '{\"key\":\"API_KEY_ANDA\",\"action\":\"add\",\"service\":1,\"link\":\"https://instagram.com/username\",\"quantity\":1000}'",
+    "php_add": "<?php\n$post = ['key' => 'API_KEY_ANDA', 'action' => 'add', 'service' => 1, 'link' => 'https://instagram.com/username', 'quantity' => 1000];\n$ch = curl_init('https://buzzerpanel.id/api/v2');\ncurl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => http_build_query($post), CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 60]);\n$res = json_decode(curl_exec($ch), true);\nif (isset($res['error'])) { echo 'Gagal: ' . $res['error']; } else { echo 'Order ID: ' . $res['order']; }"
+  }
+}

@@ -77,6 +77,33 @@ export async function countUserDeposits(userId: number, owner: number | null): P
   return r?.c ?? 0;
 }
 
+/** Hitung deposit per status (untuk ringkasan history rich). */
+export async function countUserDepositsByStatus(
+  userId: number,
+  owner: number | null
+): Promise<Record<string, number>> {
+  const cond = owner == null ? " AND owner_id IS NULL" : " AND owner_id = ?";
+  const rows = await q<{ status: string; c: number }>(
+    `SELECT status, COUNT(*) AS c FROM tb_deposits WHERE user_id = ?${cond} GROUP BY status`,
+    owner == null ? [userId] : [userId, owner]
+  );
+  return Object.fromEntries(rows.map((r) => [r.status, Number(r.c)]));
+}
+
+/** Total nominal deposit berstatus (mis. PAID) — untuk ringkasan rich. */
+export async function sumUserDepositsByStatus(
+  userId: number,
+  owner: number | null,
+  status: string
+): Promise<number> {
+  const cond = owner == null ? " AND owner_id IS NULL" : " AND owner_id = ?";
+  const r = await q1<{ s: number | null }>(
+    `SELECT SUM(amount) AS s FROM tb_deposits WHERE user_id = ? AND status = ?${cond}`,
+    owner == null ? [userId, status] : [userId, status, owner]
+  );
+  return Number(r?.s ?? 0);
+}
+
 export async function getUserDepositsPaged(
   userId: number,
   limit: number,

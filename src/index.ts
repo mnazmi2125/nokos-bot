@@ -47,8 +47,24 @@ import {
   OperatorItem,
   historyOrderText,
   historyOrderKb,
+  historySmmOrderText,
+  historyOrderRichHtml,
+  historySmmOrderRichHtml,
+  orderHistoryRichHtml,
+  historySummary,
+  orderCardRichHtml,
+  suntikOrderCardRichHtml,
+  suntikOrderQueuedRichHtml,
+  suntikOrderQueuedText,
+  suntikOrderStatusRichHtml,
+  richDemoHtml,
+  tosRichHtml,
+  helpRichHtml,
   historyDepositText,
   historyDepositKb,
+  historyDepositRichHtml,
+  depositHistoryRichHtml,
+  depositSummary,
   HISTORY_PAGE_SIZE,
   insufficientBalanceText,
   systemEmptyText,
@@ -56,6 +72,30 @@ import {
   orderCardText,
   orderCardKb,
   backToMenuKb,
+  suntikText,
+  suntikHomeRichHtml,
+  suntikPlatformKb,
+  suntikCategoryText,
+  suntikCategoryKb,
+  suntikServiceText,
+  suntikServiceKb,
+  suntikDetailText,
+  suntikDetailRichHtml,
+  suntikCategoryRichHtml,
+  suntikServiceRichHtml,
+  suntikDetailKb,
+  suntikTargetPromptText,
+  suntikTargetPromptRichHtml,
+  suntikQtyPromptText,
+  suntikQtyPromptRichHtml,
+  suntikSummaryText,
+  suntikSummaryRichHtml,
+  suntikSummaryKb,
+  suntikCancelText,
+  suntikPromptKb,
+  suntikOrderCardText,
+  suntikPayErrorText,
+  suntikOrderStatusText,
   wdRequestText,
   wdRequestKb,
   wdSetPaymentMethodText,
@@ -92,7 +132,7 @@ import {
 } from "./providers/index.js";
 import type { SmsService, SmsCountry, SmsProduct } from "./providers/smscode/catalog.js";
 import { calcPrice, loadTiers } from "./pricing.js";
-import { getOrCreateUser, changeBalance } from "./db/users.js";
+import { getOrCreateUser, changeBalance, getBalance } from "./db/users.js";
 import { q1 } from "./db/index.js";
 import {
   getResellerByTelegram,
@@ -107,7 +147,7 @@ import {
 import { getSetting, setSetting } from "./db/settings.js";
 import { listEnabledProviders, type DbProvider } from "./db/providers.js";
 import { ttlCache } from "./cache.js";
-import { newBatchId, insertOrder, countUserOrders, getUserOrdersPaged } from "./db/orders.js";
+import { newBatchId, insertOrder, countUserOrders, getUserOrdersPaged, countUserOrdersByStatus } from "./db/orders.js";
 import { insertWithdrawal, getWithdrawalsPaged, countWithdrawals, hasPendingWithdrawal } from "./db/withdrawals.js";
 import {
   insertDeposit,
@@ -116,9 +156,45 @@ import {
   DbDeposit,
   countUserDeposits,
   getUserDepositsPaged,
+  countUserDepositsByStatus,
+  sumUserDepositsByStatus,
 } from "./db/deposits.js";
 import { getPgAdapter, getPgAdapterFor, DEPOSIT_EXPIRE_MIN } from "./pg/index.js";
 import { setOtpNotifier, gopayHealth } from "./pg/qris/gopay.js";
+import {
+  listPlatforms,
+  listCategories,
+  listServices,
+  getService,
+  sellPrice,
+  PLATFORMS,
+} from "./providers/buzzerpanel/catalog.js";
+import {
+  insertSmmOrder,
+  markSmmSent,
+  markSmmRefunded,
+  markSmmWaitingFunds,
+  claimWaitingFunds,
+  getWaitingFundsOrders,
+  updateSmmStatus,
+  finalizeSmmStatus,
+  getPollableSmmOrders,
+  getSmmOrder,
+  countUserSmmOrders,
+  getUserSmmOrdersPaged,
+  countUserSmmByStatus,
+  type DbSmmOrder,
+  type SmmStatus,
+} from "./db/smm.js";
+import {
+  bzAdd,
+  bzBalance,
+  bzStatusMany,
+  type BzOrderStatus,
+  type BzError,
+} from "./providers/buzzerpanel/client.js";
+import { randomUUID } from "node:crypto";
+import { notifySmmWaitingFunds } from "./notify.js";
 import { qrPhotoSource } from "./pg/qr.js";
 import { startPoller, cancelOrderHandler, finishOrderHandler } from "./poller.js";
 
@@ -194,6 +270,22 @@ interface OperatorViewState {
 const operatorView = new Map<number, OperatorViewState>();
 
 const awaitingSearch = new Set<number>();
+// State alur beli SMM (suntik) — tahap: input target → input qty → ringkasan
+interface SuntikBuyState {
+  platform: string;
+  catIdx: number;
+  svcId: number;
+  name: string;
+  rate: number; // modal per 1000
+  sell: number; // harga jual per 1000
+  min: number;
+  max: number;
+  stage: "target" | "qty" | "summary";
+  target?: string;
+  qty?: number;
+  price?: number;
+}
+const suntikBuy = new Map<number, SuntikBuyState>();
 const awaitingCountrySearch = new Set<number>();
 const awaitingResellerToken = new Set<number>();
 const replacingResellerToken = new Set<number>();
@@ -365,6 +457,21 @@ async function renderMenuRich(from: {
   return menuRichHtml(m.name, from.id, from.username ?? "-", m.balance, m.totalUser);
 }
 
+// Kirim pesan baru — coba rich, fallback ke Markdown lama.
+async function replyRichOrText(
+  ctx: { reply: (...args: any[]) => any; replyWithRichMessage: (...args: any[]) => any },
+  html: string,
+  text: string,
+  kb: unknown
+) {
+  try {
+    return await ctx.replyWithRichMessage({ html }, { reply_markup: kb });
+  } catch (e) {
+    console.warn("[rich] reply rich gagal, fallback markdown:", (e as Error).message);
+    return ctx.reply(text, { parse_mode: "Markdown", reply_markup: kb });
+  }
+}
+
 // Kirim menu (baru) — coba rich message, fallback ke menu Markdown lama.
 // opts.effectId = animasi efek layar penuh saat pesan dikirim (hanya untuk /start).
 async function replyMenu(
@@ -440,10 +547,15 @@ bot.command("history", async (ctx) => {
     return ctx.reply("Database belum aktif");
   const user = await getOrCreateUser(ctx.from);
   const v = await orderHistoryView(user.id, 1);
-  return ctx.reply(v.text, {
-    parse_mode: "Markdown",
-    reply_markup: v.kb,
-  });
+  try {
+    return await ctx.replyWithRichMessage({ html: v.html }, { reply_markup: v.kb });
+  } catch (e) {
+    console.warn("[rich] reply history rich gagal, fallback markdown:", (e as Error).message);
+    return ctx.reply(v.text, {
+      parse_mode: "Markdown",
+      reply_markup: v.kb,
+    });
+  }
 });
 
 bot.command("hisdeposit", async (ctx) => {
@@ -452,22 +564,54 @@ bot.command("hisdeposit", async (ctx) => {
     return ctx.reply("Database belum aktif");
   const user = await getOrCreateUser(ctx.from);
   const v = await depositHistoryView(user.id, 1);
-  return ctx.reply(v.text, {
-    parse_mode: "Markdown",
-    reply_markup: v.kb,
-  });
+  try {
+    return await ctx.replyWithRichMessage({ html: v.html }, { reply_markup: v.kb });
+  } catch (e) {
+    console.warn("[rich] reply deposit rich gagal, fallback markdown:", (e as Error).message);
+    return ctx.reply(v.text, {
+      parse_mode: "Markdown",
+      reply_markup: v.kb,
+    });
+  }
 });
 
-bot.command("help", async (ctx) =>
-  ctx.reply(helpTextFor(await activeCsContact()), {
+bot.command("help", async (ctx) => {
+  const html = helpRichHtml(await activeCsContact());
+  try {
+    return await ctx.replyWithRichMessage({ html }, { reply_markup: backMenu });
+  } catch (e) {
+    console.warn("[rich] help rich gagal, fallback markdown:", (e as Error).message);
+    return ctx.reply(helpTextFor(await activeCsContact()), {
+      parse_mode: "Markdown",
+      reply_markup: backMenu,
+    });
+  }
+});
+
+// TEMPORARY: pratinjau elemen rich message (hapus setelah selesai design).
+bot.command("richtest", async (ctx) => {
+  try {
+    return await ctx.replyWithRichMessage({ html: richDemoHtml() }, { reply_markup: backMenu });
+  } catch (e) {
+    console.warn("[rich] demo gagal:", (e as Error).message);
+    return ctx.reply("Rich message gagal di klien ini: " + (e as Error).message);
+  }
+});
+
+bot.callbackQuery("help", async (ctx) => {
+  try {
+    return await ctx.editMessageText(
+      { html: helpRichHtml(await activeCsContact()) },
+      { reply_markup: backMenu }
+    );
+  } catch (e) {
+    console.warn("[rich] help rich gagal, fallback markdown:", (e as Error).message);
+  }
+  return ctx.editMessageText(helpTextFor(await activeCsContact()), {
     parse_mode: "Markdown",
     reply_markup: backMenu,
-  })
-);
-
-bot.callbackQuery("help", async (ctx) =>
-  ctx.editMessageText(helpTextFor(await activeCsContact()), { parse_mode: "Markdown", reply_markup: backMenu })
-);
+  });
+});
 
 async function getResellerView(
   telegramId: number
@@ -816,6 +960,14 @@ bot.callbackQuery(/^wd_hist:(\d+)$/, async (ctx) => {
 
 bot.callbackQuery("tos", async (ctx) => {
   await ctx.answerCallbackQuery();
+  try {
+    return await ctx.editMessageText(
+      { html: tosRichHtml(DEPOSIT_EXPIRE_MIN, await activeCsContact()) },
+      { reply_markup: backMenu }
+    );
+  } catch (e) {
+    console.warn("[rich] tos rich gagal, fallback markdown:", (e as Error).message);
+  }
   return ctx.editMessageText(
     "*SYARAT & KETENTUAN*\n" +
       "Terakhir diperbarui: 22 Oktober 2026\n\n" +
@@ -853,6 +1005,675 @@ bot.callbackQuery("order", async (ctx) => {
     reply_markup: orderServerKb,
   });
 });
+
+// ── Suntik Follow/Subs (SMM buzzerpanel) ──────────────────────────────
+// Tahap 3a: halaman deskripsi + tombol platform. Redirect ke kategori → tahap berikutnya.
+bot.callbackQuery("suntik_followers", async (ctx) => {
+  suntikBuy.delete(ctx.from.id);
+  try {
+    return await ctx.editMessageText({ html: suntikHomeRichHtml() }, { reply_markup: suntikPlatformKb(listPlatforms()) });
+  } catch (e) {
+    console.warn("[rich] home suntik rich gagal, fallback:", (e as Error).message);
+  }
+  return ctx.editMessageText(suntikText, { parse_mode: "Markdown", reply_markup: suntikPlatformKb(listPlatforms()) });
+});
+
+bot.callbackQuery(/^suntik:cat:(\w+)$/, async (ctx) => {
+  const platform = ctx.match[1];
+  const cfg = PLATFORMS[platform];
+  if (!cfg) return ctx.answerCallbackQuery({ text: "Platform tidak dikenal" });
+  await ctx.answerCallbackQuery({ text: "⏳ Memuat kategori..." });
+  try {
+    const cats = await listCategories(platform);
+    if (!cats.length) return ctx.editMessageText("⚠️ Belum ada kategori tersedia.");
+    try {
+      return await ctx.editMessageText(
+        { html: suntikCategoryRichHtml(cfg.emoji, cfg.label, cats.length) },
+        { reply_markup: suntikCategoryKb(platform, cats) }
+      );
+    } catch (e) {
+      console.warn("[rich] kategori suntik rich gagal, fallback:", (e as Error).message);
+    }
+    return ctx.editMessageText(suntikCategoryText(cfg.emoji, cfg.label, cats.length), {
+      parse_mode: "Markdown",
+      reply_markup: suntikCategoryKb(platform, cats),
+    });
+  } catch (e) {
+    return ctx.editMessageText(`⚠️ Gagal memuat kategori: ${(e as Error).message}`);
+  }
+});
+
+// Daftar layanan per kategori: 10 teratas hasil fetch + featured di bawah.
+bot.callbackQuery(/^suntik:svc:(\w+):(\d+)$/, async (ctx) => {
+  const platform = ctx.match[1];
+  const catIdx = Number(ctx.match[2]);
+  const cfg = PLATFORMS[platform];
+  if (!cfg) return ctx.answerCallbackQuery({ text: "Platform tidak dikenal" });
+  await ctx.answerCallbackQuery({ text: "⏳ Memuat layanan..." });
+  try {
+    const cats = await listCategories(platform);
+    const cat = cats[catIdx];
+    if (!cat) return ctx.editMessageText("⚠️ Kategori tidak ditemukan.");
+    const svcs = await listServices(platform, cat.key);
+    if (!svcs.length) return ctx.editMessageText("⚠️ Belum ada layanan tersedia.");
+    try {
+      return await ctx.editMessageText(
+        { html: suntikServiceRichHtml(cat.label, svcs.length, svcs.length) },
+        { reply_markup: suntikServiceKb(platform, catIdx, svcs) }
+      );
+    } catch (e) {
+      console.warn("[rich] daftar suntik rich gagal, fallback:", (e as Error).message);
+    }
+    return ctx.editMessageText(suntikServiceText(cat.label, svcs.length, svcs.length), {
+      parse_mode: "HTML",
+      reply_markup: suntikServiceKb(platform, catIdx, svcs),
+    });
+  } catch (e) {
+    return ctx.editMessageText(`⚠️ Gagal memuat layanan: ${(e as Error).message}`);
+  }
+});
+
+// Kembali dari daftar layanan → daftar kategori platform.
+bot.callbackQuery(/^suntik:backcat:(\w+)$/, async (ctx) => {
+  const platform = ctx.match[1];
+  const cfg = PLATFORMS[platform];
+  if (!cfg) return ctx.answerCallbackQuery({ text: "Platform tidak dikenal" });
+  const cats = await listCategories(platform);
+  try {
+    return await ctx.editMessageText(
+      { html: suntikCategoryRichHtml(cfg.emoji, cfg.label, cats.length) },
+      { reply_markup: suntikCategoryKb(platform, cats) }
+    );
+  } catch (e) {
+    console.warn("[rich] backcat rich gagal, fallback:", (e as Error).message);
+  }
+  return ctx.editMessageText(suntikCategoryText(cfg.emoji, cfg.label, cats.length), {
+    parse_mode: "Markdown",
+    reply_markup: suntikCategoryKb(platform, cats),
+  });
+});
+
+// Detail layanan (klik tombol di daftar layanan).
+bot.callbackQuery(/^suntik:buy:(\w+):(\d+):(\d+)$/, async (ctx) => {
+  const [, platform, catIdx, svcId] = ctx.match;
+  suntikBuy.delete(ctx.from.id); // kembali ke detail → batal alur input sebelumnya
+  await ctx.answerCallbackQuery({ text: "⏳ Memuat detail..." });
+  try {
+    const cats = await listCategories(platform);
+    const cat = cats[Number(catIdx)];
+    if (!cat) return ctx.editMessageText("⚠️ Kategori tidak ditemukan.");
+    const svc = await getService(platform, cat.key, Number(svcId));
+    if (!svc) return ctx.editMessageText("⚠️ Layanan tidak ditemukan.");
+    const sell = await sellPrice(Number(svc.rate));
+    const detail = {
+      name: svc.name,
+      category: cat.label,
+      sell,
+      min: Number(svc.min),
+      max: Number(svc.max),
+      refill: svc.refill,
+      refillDays: svc.refill_days,
+      cancel: svc.cancel,
+      avgTime: svc.average_time ?? null,
+    };
+    try {
+      return await ctx.editMessageText(
+        { html: suntikDetailRichHtml(detail) },
+        { reply_markup: suntikDetailKb(platform, Number(catIdx), Number(svcId)) }
+      );
+    } catch (e) {
+      console.warn("[rich] detail suntik rich gagal, fallback markdown:", (e as Error).message);
+    }
+    return ctx.editMessageText(suntikDetailText(detail), {
+      parse_mode: "Markdown",
+      reply_markup: suntikDetailKb(platform, Number(catIdx), Number(svcId)),
+    });
+  } catch (e) {
+    return ctx.editMessageText(`⚠️ Gagal memuat detail: ${(e as Error).message}`);
+  }
+});
+
+// Klik "🛒 Beli" → kirim prompt target dengan force_reply (gaya form).
+bot.callbackQuery(/^suntik:req:(\w+):(\d+):(\d+)$/, async (ctx) => {
+  const [, platform, catIdx, svcId] = ctx.match;
+  const id = ctx.from.id;
+  const cfg = PLATFORMS[platform];
+  if (!cfg) return ctx.answerCallbackQuery({ text: "Platform tidak dikenal" });
+  try {
+    const cats = await listCategories(platform);
+    const cat = cats[Number(catIdx)];
+    if (!cat) return ctx.answerCallbackQuery({ text: "Kategori tidak ditemukan" });
+    const svc = await getService(platform, cat.key, Number(svcId));
+    if (!svc) return ctx.answerCallbackQuery({ text: "Layanan tidak ditemukan" });
+    const sell = await sellPrice(Number(svc.rate));
+    const st: SuntikBuyState = {
+      platform,
+      catIdx: Number(catIdx),
+      svcId: Number(svcId),
+      name: svc.name,
+      rate: Number(svc.rate),
+      sell,
+      min: Number(svc.min),
+      max: Number(svc.max),
+      stage: "target",
+    };
+    suntikBuy.set(id, st);
+    await ctx.answerCallbackQuery();
+    return replyRichOrText(
+      ctx,
+      suntikTargetPromptRichHtml({
+        name: svc.name,
+        sell,
+        min: st.min,
+        max: st.max,
+        targetHint: cfg.targetHint,
+      }),
+      suntikTargetPromptText({
+        name: svc.name,
+        sell,
+        min: st.min,
+        max: st.max,
+        targetHint: cfg.targetHint,
+      }),
+      suntikPromptKb(platform, Number(catIdx), Number(svcId))
+    );
+  } catch (e) {
+    return ctx.answerCallbackQuery({ text: `Gagal: ${(e as Error).message}`, show_alert: true });
+  }
+});
+
+// Bayar: potong saldo user → insert order → add ke buzzerpanel → kartu order.
+// Gagal kirim ke provider → refund otomatis (anti refund ganda via flag `refunded`).
+const suntikPaying = new Set<number>(); // anti klik Bayar dobel
+
+bot.callbackQuery("suntik:pay", async (ctx) => {
+  const id = ctx.from.id;
+  // ID DB (tb_users.id) ≠ telegram_id — wajib resolve dulu.
+  const user = await getOrCreateUser(ctx.from);
+  const uid = user.id;
+  const sb = suntikBuy.get(id);
+  if (!sb || sb.stage !== "summary" || !sb.target || !sb.qty || !sb.price)
+    return ctx.answerCallbackQuery({ text: "Ringkasan tidak ditemukan — ulangi beli.", show_alert: true });
+  if (suntikPaying.has(id)) return ctx.answerCallbackQuery({ text: "⏳ Order sedang diproses..." });
+  suntikPaying.add(id);
+
+  const price = sb.price;
+  const qty = sb.qty;
+  const modal = Math.ceil((sb.rate * qty) / 1000);
+  const refKey = `smm-${randomUUID()}`;
+  let dbId = 0;
+  let balanceAfter: number | null = null;
+
+  try {
+    // 1. Cek + potong saldo user.
+    const bal = await getBalance(uid);
+    if (bal < price) {
+      suntikBuy.delete(id);
+      await ctx.answerCallbackQuery({ text: `Saldo kurang (butuh Rp ${price.toLocaleString("id-ID")})`, show_alert: true });
+      return ctx.editMessageText(suntikPayErrorText(`Saldo Anda Rp ${bal.toLocaleString("id-ID")}, butuh Rp ${price.toLocaleString("id-ID")}. Silakan deposit dulu.`), {
+        parse_mode: "Markdown",
+        reply_markup: suntikSummaryKb(),
+      });
+    }
+    const cut = await changeBalance(uid, -price, "PURCHASE", refKey, `Suntik: ${sb.name.slice(0, 60)}`);
+    if (!cut.ok) {
+      suntikBuy.delete(id);
+      return ctx.editMessageText(suntikPayErrorText(cut.reason ?? "Gagal memotong saldo."), { parse_mode: "Markdown" });
+    }
+    balanceAfter = cut.balance ?? bal - price;
+
+    // 2. Simpan order (CREATED) — idempotency_key unik.
+    const cats = await listCategories(sb.platform);
+    dbId = await insertSmmOrder({
+      userId: uid,
+      chatId: ctx.chat?.id ?? null,
+      messageId: ctx.callbackQuery?.message?.message_id ?? null,
+      platform: sb.platform,
+      category: cats[sb.catIdx]?.key ?? "-",
+      bzServiceId: sb.svcId,
+      serviceName: sb.name,
+      target: sb.target,
+      quantity: qty,
+      priceModal: modal,
+      priceSell: price,
+      idempotencyKey: refKey,
+    });
+
+    // 3. Add ke buzzerpanel (potong saldo buzzerpanel provider).
+    const bzOrderId = await bzAdd({
+      service: sb.svcId,
+      link: sb.target,
+      quantity: qty,
+      idempotencyKey: refKey,
+    });
+
+    // 4. Sukses → tandai SENT + kartu order.
+    await markSmmSent(dbId, bzOrderId);
+    suntikBuy.delete(id);
+    await ctx.answerCallbackQuery({ text: "✅ Order terkirim ke provider" });
+    const card = {
+      bzOrderId,
+      name: sb.name,
+      target: sb.target,
+      qty,
+      price,
+      balanceAfter: cut.balance ?? bal - price,
+    };
+    try {
+      return await ctx.editMessageText({ html: suntikOrderCardRichHtml(card) }, { reply_markup: backMenu });
+    } catch (e) {
+      console.warn("[rich] edit kartu suntik rich gagal, fallback markdown:", (e as Error).message);
+      return ctx.editMessageText(suntikOrderCardText({ dbId, ...card }), {
+        parse_mode: "Markdown",
+        reply_markup: backMenu,
+      });
+    }
+  } catch (e) {
+    const err = e as BzError;
+    const msg = err.message;
+    suntikBuy.delete(id);
+
+    // T1: saldo PROVIDER kurang → order TETAP dibuat (antri internal),
+    // saldo user TIDAK direfund, tampilan ke user tetap normal "Antrian".
+    if (err.code === "NO_BALANCE" && dbId) {
+      const ok = await markSmmWaitingFunds(dbId);
+      if (ok) {
+        console.warn(`[smm] order #${dbId} antri — saldo provider kurang (WAITING_FUNDS)`);
+        // T2: notif channel khusus owner (dengan nama user) + tombol Kirim/Batalkan.
+        void notifySmmWaitingFunds(bot, {
+          id: dbId,
+          service_name: sb.name,
+          quantity: qty,
+          price_sell: price,
+          price_modal: modal,
+          balanceProvider: (await bzBalance().catch(() => null)) ?? undefined,
+          user: {
+            firstName: ctx.from.first_name,
+            lastName: ctx.from.last_name,
+            username: ctx.from.username,
+          },
+        });
+        await ctx.answerCallbackQuery({ text: "✅ Order diterima" });
+        const card = {
+          dbId,
+          name: sb.name,
+          target: sb.target,
+          qty,
+          price,
+          balanceAfter: balanceAfter ?? 0,
+        };
+        try {
+          return await ctx.editMessageText({ html: suntikOrderQueuedRichHtml(card) }, { reply_markup: backMenu });
+        } catch (e) {
+          console.warn("[rich] kartu antri suntik rich gagal, fallback markdown:", (e as Error).message);
+          return ctx.editMessageText(suntikOrderQueuedText(card), {
+            parse_mode: "Markdown",
+            reply_markup: backMenu,
+          });
+        }
+      }
+      // gagal menandai (sudah bukan CREATED) → jatuh ke refund biasa di bawah.
+    }
+
+    // 5. Gagal lain → refund saldo user + tandai order (bila sudah tersimpan).
+    try {
+      await changeBalance(uid, price, "REFUND", refKey, `Refund suntik gagal kirim: ${msg.slice(0, 80)}`);
+      if (dbId) await markSmmRefunded(dbId, "FAILED");
+    } catch {}
+    console.error("[smm] order gagal:", msg);
+    return ctx.editMessageText(suntikPayErrorText(msg), { parse_mode: "Markdown", reply_markup: backMenu });
+  } finally {
+    suntikPaying.delete(id);
+  }
+});
+
+// Batal alur beli.
+bot.callbackQuery("suntik:cancel", async (ctx) => {
+  suntikBuy.delete(ctx.from.id);
+  await ctx.answerCallbackQuery();
+  return ctx.editMessageText(suntikCancelText, { reply_markup: backMenu });
+});
+
+// ── T3: aksi order antri (tombol di channel khusus owner) ────────────────
+// ▶️ Kirim Sekarang → flush antrian FIFO (cek saldo provider dulu)
+// ❌ Batalkan       → refund saldo user + kartu user jadi Dibatalkan
+
+/** Channel notif owner cocok dengan chat tempat tombol ditekan? */
+function isOwnerAlertChat(chat: { id: number; username?: string | null }): boolean {
+  const raw = process.env.OWNER_ALERT_CHANNEL_ID?.trim();
+  if (!raw) return false;
+  if (raw.startsWith("@")) return chat.username === raw.slice(1).toLowerCase();
+  return String(chat.id) === raw;
+}
+
+/**
+ * Siapa yang boleh menekan tombol di channel alert:
+ * - `OWNER_ALERT_ALLOWED_IDS` (env, pisah koma) → selalu boleh
+ * - bot reseller → hanya OWNER_ID
+ * - bot utama    → ADMIN/CREATOR channel alert (dicek ke Telegram)
+ * Gagal cek → tolak (aman).
+ */
+function alertAllowedIds(): Set<number> {
+  return new Set(
+    (process.env.OWNER_ALERT_ALLOWED_IDS ?? "")
+      .split(",")
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n > 0)
+  );
+}
+
+async function isAlertActor(from: { id: number }, chatId: number): Promise<boolean> {
+  if (alertAllowedIds().has(from.id)) return true; // whitelist env
+  if (OWNER_ID != null) return from.id === OWNER_ID;
+  try {
+    const m = await bot.api.getChatMember(chatId, from.id);
+    return m.status === "creator" || m.status === "administrator";
+  } catch {
+    return false; // gagal cek → tolak (aman)
+  }
+}
+
+/**
+ * Kirim ulang antrian WAITING_FUNDS — urut FIFO (id kecil dulu).
+ * Berhenti bila saldo provider tidak cukup untuk order berikutnya.
+ */
+async function flushWaitingFunds(): Promise<{ sent: number; left: number; note: string }> {
+  const queue = await getWaitingFundsOrders(50); // FIFO
+  if (!queue.length) return { sent: 0, left: 0, note: "Antrian kosong." };
+
+  let balance: number;
+  try {
+    balance = await bzBalance();
+  } catch (e) {
+    return { sent: 0, left: queue.length, note: `Gagal cek saldo provider: ${(e as Error).message}` };
+  }
+
+  let sent = 0;
+  for (const o of queue) {
+    if (balance < o.price_modal) break; // saldo kurang → sisanya tetap antri
+    const claimed = await claimWaitingFunds(o.id); // atomik anti klik ganda
+    if (!claimed) continue; // sudah diproses tempat lain
+    try {
+      const bzOrderId = await bzAdd({
+        service: o.bz_service_id,
+        link: o.target,
+        quantity: o.quantity,
+        idempotencyKey: o.idempotency_key, // sama → tidak dobel di provider
+      });
+      await markSmmSent(o.id, bzOrderId);
+      balance -= o.price_modal;
+      sent++;
+      console.log(`[smm] order #${o.id} terkirim ulang (provider #${bzOrderId})`);
+      // Kartu user: Antrian → order terkirim.
+      const bal = await getBalance(o.user_id).catch(() => 0);
+      await notifySmmFinal(
+        o,
+        suntikOrderCardText({
+          dbId: o.id,
+          bzOrderId,
+          name: o.service_name,
+          target: o.target,
+          qty: Number(o.quantity),
+          price: o.price_sell,
+          balanceAfter: bal,
+        }),
+        suntikOrderCardRichHtml({
+          bzOrderId,
+          name: o.service_name,
+          target: o.target,
+          qty: Number(o.quantity),
+          price: o.price_sell,
+          balanceAfter: bal,
+        })
+      );
+    } catch (e) {
+      const err = e as BzError;
+      if (err.code === "NO_BALANCE") {
+        await markSmmWaitingFunds(o.id); // balik ke antri
+        break;
+      }
+      // Gagal lain → refund user + kartu jadi Gagal.
+      console.error(`[smm] kirim ulang order #${o.id} gagal:`, err.message);
+      await refundSmm(o, o.price_sell, "FAILED");
+      const fresh = (await getSmmOrder(o.id)) ?? o;
+      const bal = await getBalance(o.user_id).catch(() => null);
+      await notifySmmFinal(
+        fresh,
+        suntikOrderStatusText({
+          dbId: fresh.id,
+          bzOrderId: fresh.bz_order_id ?? 0,
+          name: fresh.service_name,
+          target: fresh.target,
+          qty: Number(fresh.quantity),
+          price: fresh.price_sell,
+          status: "FAILED",
+          refund: o.price_sell,
+          balanceAfter: bal,
+        }),
+        suntikOrderStatusRichHtml({
+          bzOrderId: fresh.bz_order_id ?? 0,
+          name: fresh.service_name,
+          target: fresh.target,
+          qty: Number(fresh.quantity),
+          price: fresh.price_sell,
+          status: "FAILED",
+          refund: o.price_sell,
+          balanceAfter: bal,
+        })
+      );
+    }
+  }
+
+  const left = (await getWaitingFundsOrders(50)).length;
+  const note = sent
+    ? left
+      ? `✅ ${sent} order terkirim · ${left} masih antri (saldo kurang).`
+      : `✅ ${sent} order terkirim — antrian habis.`
+    : `⚠️ Belum ada yang terkirim — saldo provider belum mencukupi (${left} antri).`;
+  return { sent, left, note };
+}
+
+// ▶️ Kirim Sekarang — flush seluruh antrian FIFO.
+bot.callbackQuery(/^smmq:send:(\d+)$/, async (ctx) => {
+  const chat = ctx.callbackQuery?.message?.chat;
+  if (!chat || !isOwnerAlertChat(chat) || !(await isAlertActor(ctx.from, chat.id)))
+    return ctx.answerCallbackQuery({ text: "❌ Tidak berwenang", show_alert: true });
+  try {
+    const r = await flushWaitingFunds();
+    if (!r.sent) {
+      // Saldo masih kurang → ALERT saja, kartu + tombol TIDAK diedit (tetap utuh).
+      return ctx.answerCallbackQuery({ text: `⚠️ ${r.note}`, show_alert: true });
+    }
+    await ctx.answerCallbackQuery({ text: `✅ ${r.sent} order terkirim` });
+    return ctx.editMessageText(
+      `⚠️ <b>ORDER ANTRI — SALDO PROVIDER KURANG</b>\n\n${r.note}`,
+      { parse_mode: "HTML" }
+    );
+  } catch (e) {
+    return ctx.answerCallbackQuery({ text: `⚠️ Gagal: ${(e as Error).message}`, show_alert: true });
+  }
+});
+
+// ❌ Batalkan — refund saldo user (1 order), kartu user jadi Dibatalkan.
+bot.callbackQuery(/^smmq:cancel:(\d+)$/, async (ctx) => {
+  const id = Number(ctx.match[1]);
+  const chat = ctx.callbackQuery?.message?.chat;
+  if (!chat || !isOwnerAlertChat(chat) || !(await isAlertActor(ctx.from, chat.id)))
+    return ctx.answerCallbackQuery({ text: "❌ Tidak berwenang", show_alert: true });
+
+  const o = await getSmmOrder(id);
+  if (!o || o.status !== "WAITING_FUNDS")
+    return ctx.answerCallbackQuery({ text: "Order sudah tidak dalam antrian." });
+
+  await ctx.answerCallbackQuery({ text: "⏳ Membatalkan..." });
+  const ok = await refundSmm(o, o.price_sell, "CANCELED"); // anti refund ganda
+  if (!ok) return ctx.editMessageText(`Order #${id} tidak bisa dibatalkan (sudah diproses).`);
+
+  console.log(`[smm] order #${id} dibatalkan owner — refund Rp ${o.price_sell}`);
+  const fresh = (await getSmmOrder(o.id)) ?? o;
+  const bal = await getBalance(o.user_id).catch(() => null);
+  await notifySmmFinal(
+    fresh,
+    suntikOrderStatusText({
+      dbId: fresh.id,
+      bzOrderId: fresh.bz_order_id ?? 0,
+      name: fresh.service_name,
+      target: fresh.target,
+      qty: Number(fresh.quantity),
+      price: fresh.price_sell,
+      status: "CANCELED",
+      refund: o.price_sell,
+      balanceAfter: bal,
+    }),
+    suntikOrderStatusRichHtml({
+      bzOrderId: fresh.bz_order_id ?? 0,
+      name: fresh.service_name,
+      target: fresh.target,
+      qty: Number(fresh.quantity),
+      price: fresh.price_sell,
+      status: "CANCELED",
+      refund: o.price_sell,
+      balanceAfter: bal,
+    })
+  );
+  return ctx.editMessageText(
+    `❌ <b>ORDER ANTRI DIBATALKAN</b>\n\n🆔 ORDER ID: <code>#${id}</code>\n↩️ Refund user: Rp ${o.price_sell.toLocaleString("id-ID")}\n\nTombol dinonaktifkan.`,
+    { parse_mode: "HTML" }
+  );
+});
+
+// ── Poller status SMM (Tahap 4c) ───────────────────────────────────────
+// Cek status order SENT ke buzzerpanel → update DB → notif DM user
+// (edit kartu order; fallback pesan baru bila edit gagal).
+// Partial → refund proporsional (sisa yang tidak terkirim). Canceled/Failed → full refund.
+
+const SMM_POLL_MS = 45_000;
+let smmPolling = false;
+
+async function refundSmm(o: DbSmmOrder, amount: number, status: SmmStatus): Promise<boolean> {
+  if (amount <= 0) return false;
+  const first = await markSmmRefunded(o.id, status); // anti refund ganda
+  if (!first) return false;
+  try {
+    await changeBalance(o.user_id, amount, "REFUND", o.idempotency_key, `Refund suntik #${o.id} (${status})`);
+  } catch (e) {
+    console.error("[smm] refund gagal:", (e as Error).message);
+  }
+  return true;
+}
+
+async function notifySmmFinal(o: DbSmmOrder, text: string, html?: string): Promise<void> {
+  if (!o.chat_id) return;
+  if (o.message_id) {
+    // Coba edit rich dulu (kartu awal dikirim rich), fallback markdown.
+    if (html) {
+      try {
+        await bot.api.editMessageText(o.chat_id, o.message_id, { html }, { reply_markup: backMenu });
+        return;
+      } catch {}
+    }
+    try {
+      await bot.api.editMessageText(o.chat_id, o.message_id, text, {
+        parse_mode: "Markdown",
+        reply_markup: backMenu,
+      });
+      return;
+    } catch {} // pesan terlalu tua / sudah diedit → fallback kirim baru
+  }
+  try {
+    if (html) {
+      await bot.api.sendRichMessage(o.chat_id, { html }, { reply_markup: backMenu });
+      return;
+    }
+    await bot.api.sendMessage(o.chat_id, text, { parse_mode: "Markdown", reply_markup: backMenu });
+  } catch (e) {
+    console.warn("[smm] notif gagal:", (e as Error).message);
+  }
+}
+
+async function pollSmm(): Promise<void> {
+  if (smmPolling) return;
+  smmPolling = true;
+  try {
+    const orders = await getPollableSmmOrders(100);
+    const pending = orders.filter((o) => o.bz_order_id != null);
+    if (!pending.length) return;
+
+    const res = await bzStatusMany(pending.map((o) => o.bz_order_id!));
+    for (const o of pending) {
+      const st = res[String(o.bz_order_id)] as BzOrderStatus | { error: string } | undefined;
+      if (!st || "error" in st) continue; // error sementara → coba lagi poll berikutnya
+      const raw = st.status;
+      await updateSmmStatus(o.id, o.status, {
+        bzStatus: raw,
+        startCount: st.start_count,
+        remains: st.remains,
+      });
+
+      if (raw === "Pending" || raw === "Processing" || raw === "In progress") continue;
+
+      // Status akhir — transisi atomik SENT → akhir (hanya 1 instance yang menang).
+      const qty = Number(o.quantity);
+      const remains = Number(st.remains);
+      let refund = 0;
+      let status: "COMPLETED" | "PARTIAL" | "CANCELED" | "FAILED";
+      let delivered: number | null = null;
+
+      if (raw === "Completed") {
+        status = "COMPLETED";
+        delivered = qty;
+      } else if (raw === "Partial") {
+        status = "PARTIAL";
+        const rem = Number.isFinite(remains) ? Math.max(0, Math.min(remains, qty)) : 0;
+        delivered = qty - rem;
+        refund = Math.ceil((o.price_sell * rem) / qty); // refund proporsional
+      } else if (raw === "Canceled") {
+        status = "CANCELED";
+        refund = o.price_sell; // full refund
+      } else {
+        status = "FAILED"; // status tak dikenal / expired
+        refund = o.price_sell;
+      }
+
+      const winner = await finalizeSmmStatus(o.id, status, raw);
+      if (!winner) continue; // sudah diproses instance lain
+      if (refund > 0) await refundSmm(o, refund, status);
+      const fresh = (await getSmmOrder(o.id)) ?? o;
+      const balance = await getBalance(o.user_id).catch(() => null);
+      await notifySmmFinal(
+        fresh,
+        suntikOrderStatusText({
+          dbId: fresh.id,
+          bzOrderId: fresh.bz_order_id ?? 0,
+          name: fresh.service_name,
+          target: fresh.target,
+          qty,
+          price: fresh.price_sell,
+          status,
+          delivered,
+          refund,
+          balanceAfter: balance,
+        }),
+        suntikOrderStatusRichHtml({
+          bzOrderId: fresh.bz_order_id ?? 0,
+          name: fresh.service_name,
+          target: fresh.target,
+          qty,
+          price: fresh.price_sell,
+          status,
+          delivered,
+          refund,
+          balanceAfter: balance,
+        })
+      );
+      console.log(`[smm] order #${o.id} → ${status}${refund ? ` (refund Rp ${refund})` : ""}`);
+    }
+  } catch (e) {
+    console.warn("[smm] poll error:", (e as Error).message);
+  } finally {
+    smmPolling = false;
+  }
+}
 
 async function openServer(ctx: Context & { from: object }, server: string) {
   const from = ctx.from as { id: number };
@@ -1368,20 +2189,29 @@ async function executePurchase(
       OWNER_ID
     );
     // Kirim kartu dengan tombol Cancel langsung (dbId sudah tersedia)
-    const msg = await ctx.reply(
-      orderCardText({
-        idx,
-        serviceName: view.service.name,
-        countryEmoji: view.country.emoji,
-        countryName: view.country.name,
-        phone: o.phone_number,
-        priceSell: unitPrice,
-        balanceAfter,
-        expiresAt: o.expires_at,
-        status: "ACTIVE",
-      }),
-      { parse_mode: "Markdown", reply_markup: orderCardKb(dbId, "ACTIVE") }
-    );
+    const cardFields = {
+      serviceName: view.service.name,
+      countryEmoji: view.country.emoji,
+      countryName: view.country.name,
+      phone: o.phone_number,
+      priceSell: unitPrice,
+      balanceAfter,
+      expiresAt: o.expires_at,
+      status: "ACTIVE" as const,
+    };
+    let msg: { chat: { id: number }; message_id: number };
+    try {
+      msg = await ctx.replyWithRichMessage(
+        { html: orderCardRichHtml(cardFields) },
+        { reply_markup: orderCardKb(dbId, "ACTIVE") }
+      );
+    } catch (e) {
+      console.warn("[rich] reply kartu OTP rich gagal, fallback markdown:", (e as Error).message);
+      msg = await ctx.reply(orderCardText({ idx, ...cardFields }), {
+        parse_mode: "Markdown",
+        reply_markup: orderCardKb(dbId, "ACTIVE"),
+      });
+    }
     // Simpan chat_id & message_id ke DB agar poller bisa update kartu
     await import("./db/index.js").then(({ qExec }) =>
       qExec("UPDATE tb_orders SET chat_id = ?, message_id = ? WHERE id = ?", [
@@ -1653,6 +2483,47 @@ bot.callbackQuery("dep:cancel", async (ctx) => {
 bot.on("message:text", async (ctx) => {
   const id = ctx.from.id;
 
+  // ── Alur beli SMM (ketik biasa): target → jumlah → ringkasan ────────
+  const sb = suntikBuy.get(id);
+  if (sb && (sb.stage === "target" || sb.stage === "qty")) {
+    const txt = ctx.message.text.trim();
+    const kb = suntikPromptKb(sb.platform, sb.catIdx, sb.svcId);
+    if (sb.stage === "target") {
+      // Validasi ringan target sesuai platform.
+      if (txt.length < 5 || txt.length > 300) {
+        await ctx.reply("⚠️ Target tidak valid (5–300 karakter). Kirim ulang.", { reply_markup: kb });
+        return;
+      }
+      sb.target = txt;
+      sb.stage = "qty";
+      return replyRichOrText(
+        ctx,
+        suntikQtyPromptRichHtml({ target: txt, sell: sb.sell, min: sb.min, max: sb.max }),
+        suntikQtyPromptText({ target: txt, sell: sb.sell, min: sb.min, max: sb.max }),
+        kb
+      );
+    }
+    // Tahap JUMLAH — wajib dalam batas min/max layanan.
+    const qty = Number(txt.replace(/[^\d]/g, ""));
+    if (!Number.isInteger(qty) || qty < sb.min || qty > sb.max) {
+      await ctx.reply(
+        `⚠️ Jumlah harus angka ${sb.min.toLocaleString("id-ID")} – ${sb.max.toLocaleString("id-ID")}. Kirim ulang.`,
+        { reply_markup: kb }
+      );
+      return;
+    }
+    const price = Math.ceil((sb.sell * qty) / 1000);
+    sb.stage = "summary"; // state dipertahankan sampai Bayar/Batal
+    sb.qty = qty;
+    sb.price = price;
+    return replyRichOrText(
+      ctx,
+      suntikSummaryRichHtml({ name: sb.name, sell: sb.sell, target: sb.target ?? "-", qty, price }),
+      suntikSummaryText({ name: sb.name, sell: sb.sell, target: sb.target ?? "-", qty, price }),
+      suntikSummaryKb()
+    );
+  }
+
   if (awaitingResellerToken.has(id)) {
     await handleResellerToken(ctx, ctx.message.text);
     return;
@@ -1876,30 +2747,91 @@ bot.callbackQuery(/^ofinish:(\d+)$/, async (ctx) => {
 });
 
 async function orderHistoryView(userId: number, page: number) {
-  const total = await countUserOrders(userId, OWNER_ID);
+  const [otpTotal, smmTotal, otpByStatus, smmByStatus] = await Promise.all([
+    countUserOrders(userId, OWNER_ID),
+    countUserSmmOrders(userId),
+    countUserOrdersByStatus(userId, OWNER_ID),
+    countUserSmmByStatus(userId),
+  ]);
+  const total = otpTotal + smmTotal;
   if (!total)
     return {
       text: "📭 *HISTORY ORDER*\n\nBelum ada order.",
+      html: "<p>📭 <b>HISTORY ORDER</b></p>\n<blockquote>Belum ada order.</blockquote>",
       kb: backMenu,
     };
   const totalPages = Math.max(1, Math.ceil(total / HISTORY_PAGE_SIZE));
   page = Math.min(Math.max(1, page), totalPages);
   const offset = (page - 1) * HISTORY_PAGE_SIZE;
-  const rows = await getUserOrdersPaged(userId, HISTORY_PAGE_SIZE, offset, OWNER_ID);
-  const items = rows.map((o, i) =>
-    historyOrderText({
-      idx: offset + i + 1,
+
+  // Merge 2 tabel (OTP + suntik) → urut waktu terbaru.
+  // Ambil offset+size dari masing-masing, gabung, lalu potong halaman ini.
+  const fetchN = offset + HISTORY_PAGE_SIZE;
+  const [otpRows, smmRows] = await Promise.all([
+    getUserOrdersPaged(userId, fetchN, 0, OWNER_ID),
+    getUserSmmOrdersPaged(userId, fetchN, 0),
+  ]);
+
+  type Merged =
+    | { kind: "otp"; at: string; o: (typeof otpRows)[number] }
+    | { kind: "smm"; at: string; o: (typeof smmRows)[number] };
+  const merged: Merged[] = [
+    ...otpRows.map((o) => ({ kind: "otp" as const, at: o.created_at, o })),
+    ...smmRows.map((o) => ({ kind: "smm" as const, at: o.created_at, o })),
+  ].sort((a, b) => (a.at === b.at ? b.kind === "smm" ? 1 : -1 : a.at < b.at ? 1 : -1));
+
+  const pageRows = merged.slice(offset, offset + HISTORY_PAGE_SIZE);
+  const texts: string[] = [];
+  const cards: string[] = [];
+  for (const m of pageRows) {
+    if (m.kind === "otp") {
+      const o = m.o;
+      const fields = {
+        serviceName: o.service_name,
+        phone: o.phone_number,
+        priceSell: o.price_reseller ?? o.price_sell,
+        status: o.status,
+        otpCode: o.otp_code,
+        createdAt: o.created_at,
+      };
+      texts.push(historyOrderText({ idx: 0, ...fields }));
+      cards.push(historyOrderRichHtml(fields));
+      continue;
+    }
+    const o = m.o;
+    // Jumlah yang masuk: Completed = penuh; Partial = qty − sisa;
+    // masih berjalan (SENT) → pakai `remains` dari provider bila ada.
+    let delivered: number | null = null;
+    if (o.status === "COMPLETED") delivered = o.quantity;
+    else if (o.status === "PARTIAL" || o.status === "SENT") {
+      const rem = Number(o.remains);
+      delivered = Number.isFinite(rem) && o.remains != null
+        ? Math.max(0, o.quantity - Math.min(rem, o.quantity))
+        : null;
+    }
+    const fields = {
       serviceName: o.service_name,
-      phone: o.phone_number,
-      // History juga menampilkan harga yang dibayar pembeli (harga reseller bila ada)
-      priceSell: o.price_reseller ?? o.price_sell,
+      target: o.target,
+      quantity: o.quantity,
+      priceSell: o.price_sell,
       status: o.status,
-      otpCode: o.otp_code,
+      bz_status: o.bz_status,
+      refunded: o.refunded,
+      delivered,
       createdAt: o.created_at,
-    })
-  );
+    };
+    texts.push(historySmmOrderText({ idx: o.id, ...fields }));
+    cards.push(historySmmOrderRichHtml(fields));
+  }
   return {
-    text: `📋 *HISTORY ORDER*\n\n${items.join("\n\n")}`,
+    text: `📋 *HISTORY ORDER*\n\n${texts.join("\n\n")}`,
+    html: orderHistoryRichHtml({
+      page,
+      totalPages,
+      total,
+      summary: historySummary(otpByStatus, smmByStatus),
+      cards,
+    }),
     kb: historyOrderKb(page, totalPages),
   };
 }
@@ -1908,6 +2840,12 @@ async function showOrderHistory(ctx: Context, page: number): Promise<void> {
   if (!ctx.from) return;
   const user = await getOrCreateUser(ctx.from);
   const v = await orderHistoryView(user.id, page);
+  try {
+    await ctx.editMessageText({ html: v.html }, { reply_markup: v.kb });
+    return;
+  } catch (e) {
+    console.warn("[rich] edit history rich gagal, fallback markdown:", (e as Error).message);
+  }
   await ctx.editMessageText(v.text, {
     parse_mode: "Markdown",
     reply_markup: v.kb,
@@ -1937,27 +2875,43 @@ bot.callbackQuery(/^hist:(\d+)$/, async (ctx) => {
 bot.callbackQuery("hist:p", (ctx) => ctx.answerCallbackQuery());
 
 async function depositHistoryView(userId: number, page: number) {
-  const total = await countUserDeposits(userId, OWNER_ID);
+  const [total, byStatus, totalMasuk] = await Promise.all([
+    countUserDeposits(userId, OWNER_ID),
+    countUserDepositsByStatus(userId, OWNER_ID),
+    sumUserDepositsByStatus(userId, OWNER_ID, "PAID"),
+  ]);
   if (!total)
     return {
       text: "💳 *HISTORY DEPOSIT*\n\nBelum ada deposit.",
+      html: "<p>💳 <b>HISTORY DEPOSIT</b></p>\n<blockquote>Belum ada deposit.</blockquote>",
       kb: backMenu,
     };
   const totalPages = Math.max(1, Math.ceil(total / HISTORY_PAGE_SIZE));
   page = Math.min(Math.max(1, page), totalPages);
   const offset = (page - 1) * HISTORY_PAGE_SIZE;
   const rows = await getUserDepositsPaged(userId, HISTORY_PAGE_SIZE, offset, OWNER_ID);
-  const items = rows.map((d, i) =>
-    historyDepositText({
-      idx: offset + i + 1,
+  const texts: string[] = [];
+  const cards: string[] = [];
+  for (const d of rows) {
+    const fields = {
       amount: d.amount,
       externalId: d.external_id,
       status: d.status,
       createdAt: d.created_at,
-    })
-  );
+    };
+    texts.push(historyDepositText({ idx: 0, ...fields }));
+    cards.push(historyDepositRichHtml(fields));
+  }
   return {
-    text: `💷 *HISTORY DEPOSIT*\n\n${items.join("\n\n")}`,
+    text: `💷 *HISTORY DEPOSIT*\n\n${texts.join("\n\n")}`,
+    html: depositHistoryRichHtml({
+      page,
+      totalPages,
+      total,
+      totalMasuk,
+      summary: depositSummary(byStatus),
+      cards,
+    }),
     kb: historyDepositKb(page, totalPages),
   };
 }
@@ -1966,6 +2920,12 @@ async function showDepositHistory(ctx: Context, page: number): Promise<void> {
   if (!ctx.from) return;
   const user = await getOrCreateUser(ctx.from);
   const v = await depositHistoryView(user.id, page);
+  try {
+    await ctx.editMessageText({ html: v.html }, { reply_markup: v.kb });
+    return;
+  } catch (e) {
+    console.warn("[rich] edit deposit rich gagal, fallback markdown:", (e as Error).message);
+  }
   await ctx.editMessageText(v.text, {
     parse_mode: "Markdown",
     reply_markup: v.kb,
@@ -1996,6 +2956,7 @@ bot.callbackQuery("hdep:p", (ctx) => ctx.answerCallbackQuery());
 
 bot.callbackQuery("back_menu", async (ctx) => {
   clearResellerInput(ctx.from.id);
+  suntikBuy.delete(ctx.from.id);
   return editMenu(ctx, ctx.from);
 });
 
@@ -2026,8 +2987,41 @@ void bot.api
   .then(() => console.log("[cmd] shortcut menu terpasang"))
   .catch((e) => console.error("[cmd] setMyCommands gagal:", e.message));
 
+// Re-alert order yang masih antri (WAITING_FUNDS) saat bot start —
+// kartu lama bisa saja mati (dikirim bot salah / pesan hilang).
+async function resendWaitingAlerts(): Promise<void> {
+  if (!process.env.OWNER_ALERT_CHANNEL_ID?.trim()) return;
+  try {
+    const rows = await getWaitingFundsOrders(50);
+    for (const o of rows) {
+      const u = await q1<{ username: string | null; first_name: string | null }>(
+        "SELECT username, first_name FROM tb_users WHERE id = ?",
+        [o.user_id]
+      );
+      await notifySmmWaitingFunds(bot, {
+        id: o.id,
+        service_name: o.service_name,
+        quantity: Number(o.quantity),
+        price_sell: o.price_sell,
+        price_modal: o.price_modal,
+        balanceProvider: (await bzBalance().catch(() => null)) ?? undefined,
+        user: { firstName: u?.first_name ?? null, username: u?.username ?? null },
+      });
+    }
+    if (rows.length) console.log(`[smm] ${rows.length} order antri → alert dikirim ulang`);
+  } catch (e) {
+    console.warn("[smm] re-alert antrian gagal:", (e as Error).message);
+  }
+}
+
 void warmup();
+void resendWaitingAlerts();
 startPoller(bot, OWNER_ID); // owner wajib diisi: bot utama → owner_id IS NULL, bot reseller → owner_id sendiri
+
+// Poller status order suntik (SMM) — aman dijalankan di beberapa instance:
+// transisi status atomik (hanya 1 yang menang) + refund anti ganda.
+void pollSmm();
+setInterval(() => void pollSmm(), SMM_POLL_MS);
 
 // Heartbeat untuk panel (hanya bot utama): status hidup + status GoPay tiap 60 detik.
 // GoPay hanya diping bila ada deposit PENDING (tanpa itu feed tidak dibaca → tanpa side-effect OTP).
@@ -2050,4 +3044,5 @@ if (OWNER_ID == null && process.env.DATABASE_URL) {
   setInterval(() => void hb(), 60_000);
 }
 bot.start();
+
 

@@ -112,6 +112,44 @@ CREATE TABLE IF NOT EXISTS tb_orders (
   CONSTRAINT fk_orders_user FOREIGN KEY (user_id) REFERENCES tb_users (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Order suntik follow/subs (SMM buzzerpanel)
+-- status: CREATED       = saldo user sudah dipotong, menunggu add ke buzzerpanel
+--         WAITING_FUNDS = saldo PROVIDER kurang saat add → order antri (internal;
+--                         ke user tetap tampil "Antrian"), menunggu owner deposit
+--                         lalu kirim ulang manual (FIFO)
+--         SENT          = terkirim ke buzzerpanel (bz_order_id terisi), menunggu selesai
+--         REFUNDED      = saldo user sudah dikembalikan
+--         FAILED        = order gagal (dari provider) — sudah refund
+CREATE TABLE IF NOT EXISTS tb_smm_orders (
+  id               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  user_id          BIGINT UNSIGNED NOT NULL,
+  chat_id          BIGINT NULL,
+  message_id       BIGINT NULL,
+  platform         VARCHAR(32) NOT NULL,
+  category         VARCHAR(128) NOT NULL,
+  bz_service_id    INT UNSIGNED NOT NULL,       -- service ID buzzerpanel
+  service_name     VARCHAR(255) NOT NULL,
+  target           VARCHAR(300) NOT NULL,
+  quantity         BIGINT NOT NULL,
+  price_modal      BIGINT NOT NULL,             -- modal (rate buzzerpanel, per 1000 × qty)
+  price_sell       BIGINT NOT NULL,             -- yang dibayar user (sudah margin)
+  idempotency_key  VARCHAR(64) NOT NULL,        -- anti dobel add saat retry
+  bz_order_id      BIGINT NULL,                 -- ID order di buzzerpanel
+  status           ENUM('CREATED','WAITING_FUNDS','SENT','COMPLETED','PARTIAL','CANCELED','REFUNDED','FAILED')
+                   NOT NULL DEFAULT 'CREATED',
+  bz_status        VARCHAR(32) NULL,            -- status mentah dari buzzerpanel
+  refunded         TINYINT(1) NOT NULL DEFAULT 0,
+  start_count      VARCHAR(32) NULL,
+  remains         VARCHAR(32) NULL,
+  created_at       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_smm_idem (idempotency_key),
+  KEY idx_smm_user (user_id, status),
+  KEY idx_smm_poll (status, bz_order_id),
+  CONSTRAINT fk_smm_user FOREIGN KEY (user_id) REFERENCES tb_users (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS tb_transactions (
   id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   user_id       BIGINT UNSIGNED NOT NULL,

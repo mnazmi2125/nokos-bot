@@ -134,6 +134,19 @@ export async function countUserOrders(userId: number, owner: number | null): Pro
   return r?.c ?? 0;
 }
 
+/** Hitung order OTP per status (untuk ringkasan history rich). */
+export async function countUserOrdersByStatus(
+  userId: number,
+  owner: number | null
+): Promise<Record<string, number>> {
+  const cond = owner == null ? " AND owner_id IS NULL" : " AND owner_id = ?";
+  const rows = await q<{ status: string; c: number }>(
+    `SELECT status, COUNT(*) AS c FROM tb_orders WHERE user_id = ?${cond} GROUP BY status`,
+    owner == null ? [userId] : [userId, owner]
+  );
+  return Object.fromEntries(rows.map((r) => [r.status, Number(r.c)]));
+}
+
 export async function getUserOrdersPaged(
   userId: number,
   limit: number,

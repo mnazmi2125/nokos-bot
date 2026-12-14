@@ -4,7 +4,7 @@ import { DbOrder, getActiveOrders, updateOrderStatus } from "./db/orders.js";
 import { changeBalance } from "./db/users.js";
 // Router per kolom `tb_orders.server` — server1=smscodegg, server2=tiger-sms.
 import { cancelOrder as providerCancel, getOrder } from "./providers/index.js";
-import { orderCardText, orderCardKb, depositPaidText, depositStatusText, backToMenuKb } from "./ui.js";
+import { orderCardText, orderCardRichHtml, orderCardKb, depositPaidText, depositStatusText, backToMenuKb } from "./ui.js";
 import { getPendingDeposits, markDeposit, DbDeposit } from "./db/deposits.js";
 import { creditOrderMargin } from "./db/resellers.js";
 import { getPgAdapter, DEPOSIT_EXPIRE_MIN } from "./pg/index.js";
@@ -25,28 +25,37 @@ function isExpired(iso: string | null): boolean {
 
 export async function refreshOrderCard(o: DbOrder): Promise<void> {
   if (!botRef || !o.chat_id || !o.message_id) return;
+  const fields = {
+    serviceName: o.service_name,
+    countryEmoji: o.country_emoji,
+    countryName: o.country_name,
+    phone: o.phone_number,
+    // Harga yang dibayar pembeli: harga reseller (sudah + margin) bila order via reseller
+    priceSell: o.price_reseller ?? o.price_sell,
+    balanceAfter: null as number | null,
+    expiresAt: o.expires_at,
+    status: (o.status === "PENDING" ? "ACTIVE" : o.status) as
+      | "ACTIVE"
+      | "OTP_RECEIVED"
+      | "COMPLETED"
+      | "CANCELED"
+      | "EXPIRED"
+      | "FAILED",
+    otpCode: o.otp_code,
+  };
+  const kb = { reply_markup: orderCardKb(o.id, fields.status) };
   try {
-    await botRef.api.editMessageText(
-      o.chat_id,
-      o.message_id,
-      orderCardText({
-        idx: 1,
-        serviceName: o.service_name,
-        countryEmoji: o.country_emoji,
-        countryName: o.country_name,
-        phone: o.phone_number,
-        // Harga yang dibayar pembeli: harga reseller (sudah + margin) bila order via reseller
-        priceSell: o.price_reseller ?? o.price_sell,
-        balanceAfter: null,
-        expiresAt: o.expires_at,
-        status: o.status === "PENDING" ? "ACTIVE" : o.status,
-        otpCode: o.otp_code,
-      }),
-      {
-        parse_mode: "Markdown",
-        reply_markup: orderCardKb(o.id, o.status === "PENDING" ? "ACTIVE" : o.status),
-      }
-    );
+    // Coba edit rich dulu (kartu awal dikirim rich) → fallback markdown.
+    try {
+      await botRef.api.editMessageText(o.chat_id, o.message_id, { html: orderCardRichHtml(fields) }, kb);
+      return;
+    } catch (richErr) {
+      if ((richErr as Error).message.includes("message is not modified")) return;
+    }
+    await botRef.api.editMessageText(o.chat_id, o.message_id, orderCardText({ idx: 1, ...fields }), {
+      parse_mode: "Markdown",
+      ...kb,
+    });
   } catch (e) {
     if (!(e as Error).message.includes("message is not modified")) {
       console.error(`[poll] refresh card order ${o.id}:`, (e as Error).message);
