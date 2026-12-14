@@ -206,10 +206,10 @@ export async function getService(
 
 // ── Harga jual = modal × (1 + margin%) ─────────────────────────────────
 // Margin disimpan di settings (di-edit dari panel OTP — Tahap 5).
-// Default 20% bila belum diatur.
+// Default 50% bila belum diatur.
 
 export const MARGIN_KEY = "smm_margin_pct";
-export const DEFAULT_MARGIN_PCT = 0;
+export const DEFAULT_MARGIN_PCT = 50;
 
 
 export async function getMarginPct(): Promise<number> {
